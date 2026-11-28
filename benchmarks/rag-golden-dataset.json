@@ -482,5 +482,277 @@
       "DEFAULT_DRAG_THRESHOLD_PX"
     ],
     "ground_truth": "No OrbitCameraController, saveCameraSnapshot suporta parâmetro overwrite=false para preservar a pose panorâmica de entrada caso múltiplos nós sejam focados em sequência. restoreCameraSnapshot aciona flyTarget com interpolação suave e limpa o snapshot após aterrissar. O NeuralCorePanel salva snapshot antes de focar classes solicitadas pelo chat/ferramentas ou busca em tempo real, e protege contra desseleção usando wasJustDragging com threshold configurável."
+  },
+  {
+    "id": "tc_31_server-engine_jinaservermanager",
+    "question": "Onde está a especificação da instalação multiplataforma do runtime Hermes germes.exe e do modelo Jina?",
+    "query": "installation release manifest germes.exe jina degraded mode reindex",
+    "expected_cluster": "server-engine",
+    "expected_files": [
+      "packages/server/src/embeddings/SPEC.md",
+      "goal-and-requirements.md",
+      "packages/server/src/embeddings/jinaServerManager.ts",
+      "packages/server/src/host/hermes.ts"
+    ],
+    "expected_symbols": [
+      "JinaServerManager",
+      "resolveScriptAndPython",
+      "ensureHermesEnvironment",
+      "resolveGermesExecutable"
+    ],
+    "ground_truth": "A responsabilidade e os invariantes de instalação estão em packages/server/src/embeddings/SPEC.md: release versionada com manifesto assinado e SHA-256, instalação sob demanda por usuário, staging e ativação atômica, operação degradada sem bloquear ThinkRail, preservação de versões/índices e reindexação explícita quando o contrato vetorial muda. O código atual ainda implementa sobretudo descoberta e ciclo de vida, portanto o instalador multiplataforma permanece trabalho futuro."
+  },
+  {
+    "id": "tc_32_server-engine_createserver",
+    "question": "Como o ThinkRail sempre inicializa o modelo Jina no startup e trata o MCP Hermes?",
+    "query": "createServer JinaServerManager api_embeddings 9085 germes.jar MCP fallback Bun",
+    "expected_cluster": "server-engine",
+    "expected_files": [
+      "packages/server/src/host/server.ts",
+      "packages/server/src/embeddings/jinaServerManager.ts",
+      "packages/server/src/host/hermes.ts",
+      "packages/server/src/embeddings/SPEC.md"
+    ],
+    "expected_symbols": [
+      "createServer",
+      "ensureJinaEmbeddingsServer",
+      "JinaServerManager",
+      "resolveGermesJar",
+      "testHermesConnection"
+    ],
+    "ground_truth": "createServer tenta iniciar ou anexar ao Jina antes de expor o host; o resolvedor prioriza JINA_DIST_DIR e /home/dhousefe/Projetos/rag_thinkrail/apps/cli/dist, usando jina-env/bin/python e api_embeddings.py. O Jina é validado em 127.0.0.1:9085. Para MCP, o servidor Bun hermes-mcp-server.ts é o caminho operacional padrão/fallback; germes.jar pode ser selecionado por HERMES_MCP_RUNTIME=jar, mas germes.jar 2.1.0 não completou o handshake MCP stdio e expira em 3 segundos."
+  },
+  {
+    "id": "tc_33_server-engine_reindexhermesproject",
+    "question": "Por que o botão de reindexação Hermes inicia e fica travado?",
+    "query": "hermes reindex button polling terminal error missing script",
+    "expected_cluster": "server-engine",
+    "expected_files": [
+      "packages/server/src/host/hermes.ts",
+      "apps/web/src/panels/hermes/HermesProjectsView.tsx",
+      "scripts/rag-reindex.ts"
+    ],
+    "expected_symbols": [
+      "reindexHermesProject",
+      "getHermesIndexingProgress",
+      "pollIndexingProgress"
+    ],
+    "ground_truth": "O host deve falhar explicitamente quando o script não existe e a UI deve liberar o estado local tanto em erro retornado pelo polling quanto em rejeição da requisição; sucesso permanece confirmado por hermes.getIndexingProgress."
+  },
+  {
+    "id": "tc_34_cli-host_get_project_l0_index",
+    "question": "Como integrar o servidor MCP Hermes RAG ao OpenCode e validar as camadas L0/L1/L2?",
+    "query": "hermes_rag OpenCode MCP code_search expand_graph_node",
+    "expected_cluster": "cli-host",
+    "expected_files": [
+      "apps/cli/scripts/hermes-mcp-server.ts",
+      "scripts/rag-reindex.ts"
+    ],
+    "expected_symbols": [
+      "get_project_l0_index",
+      "code_search",
+      "expand_graph_node",
+      "resolveGermesJar"
+    ],
+    "ground_truth": "Registrar mcp.servers.hermes_rag como local com bun run apps/cli/scripts/hermes-mcp-server.ts, cwd no repo e env HERMES_PROJECT/HERMES_WORKSPACE_ROOT. Validacao real: tools/list expoe 10 ferramentas; get_project_l0_index le l2j_files; code_search usa FTS5 l2j_chunk_fts com RRF multi-projeto e filtro cluster_id; expand_graph_node e ast_skeleton_tree exigem a coluna symbol_kind em l2j_symbols (alias AS kind). Jina responde 768d com norma L2 1.0 em 127.0.0.1:9085."
+  },
+  {
+    "id": "tc_35_server-engine_collectfiles",
+    "question": "Por que a reindexação do rag_thinkrail ficava em 0% varrendo indefinidamente?",
+    "query": "rag reindex collectFiles generated directories hutch astro cache progress scanning",
+    "expected_cluster": "server-engine",
+    "expected_files": [
+      "scripts/rag-reindex.ts",
+      "scripts/rag-reindex.test.ts",
+      "packages/server/src/host/hermes.ts",
+      "apps/web/src/panels/hermes/HermesIndexingBar.tsx"
+    ],
+    "expected_symbols": [
+      "collectFiles",
+      "runIncrementalReindex",
+      "reindexHermesProject",
+      "getHermesIndexingProgress"
+    ],
+    "ground_truth": "A coleta recursiva incluía árvores geradas como apps/desktop/.hutch e apps/website/.astro, e o host/UI só exibiam 0% até a coleta terminar. O filtro central agora ignora árvores geradas, vendor e caches; a execução filtrada caiu de 2064 para 1846 arquivos e o teste de fixture confirma que fontes permanecem enquanto árvores ignoradas são excluídas."
+  },
+  {
+    "id": "tc_36_cli-host_skills",
+    "question": "Como instalar os agent skills oficiais do NestJS no OpenCode V2?",
+    "query": "nestjs agent-skills OpenCode skills config",
+    "expected_cluster": "cli-host",
+    "expected_files": [
+      ".config/opencode/opencode.json"
+    ],
+    "expected_symbols": [
+      "skills",
+      "SKILL.md",
+      "bunx"
+    ],
+    "ground_truth": "OpenCode V2 descobre automaticamente ~/.config/opencode/skills, ~/.claude/skills e ~/.agents/skills (globais) e .opencode/skills, .claude/skills, .agents/skills (projeto). Instalar com bunx @nestjs/skills@latest add --dir ~/.config/opencode/skills copia os 6 skills (nestjs, nestjs-feature, nestjs-auth, nestjs-data, nestjs-testing, nestjs-production). IDs vem do diretorio, nao do frontmatter. Mudancas em skills sao recarregadas automaticamente; /reload forca reload completo."
+  },
+  {
+    "id": "tc_37_server-engine_resolveprojectslug",
+    "question": "Quais mudanças destravam L0-L1-L2 no RAG ThinkRail nos itens 1 a 3?",
+    "query": "active_projects slug cross platform reindex l2j_symbols typescript AST auto heal stopped",
+    "expected_cluster": "server-engine",
+    "expected_files": [
+      "scripts/rag-reindex.ts",
+      "scripts/rag-prune.ts",
+      "package.json",
+      "packages/server/src/embeddings/jinaServerManager.ts"
+    ],
+    "expected_symbols": [
+      "resolveProjectSlug",
+      "collectFiles",
+      "extractSymbols",
+      "runIncrementalReindex",
+      "startHeartbeatWatcher"
+    ],
+    "ground_truth": "O reindex e prune agora derivam o slug por argumento, HERMES_PROJECT ou active_projects.json; package.json usa Bun cross-platform; o reindex popula l2j_symbols com classes, interfaces, enums e funções TypeScript/JavaScript; o auto-heal não bloqueia status stopped quando autoStartEnabled continua verdadeiro, enquanto stop() desativa autoStartEnabled."
+  },
+  {
+    "id": "tc_38_server-engine_register_webgpu_plugin",
+    "question": "Como habilitar inferência Vulkan nativa na RX 580 (gfx803) com CachyOS e ONNX Runtime para o modelo Jina de embeddings?",
+    "query": "vulkan webgpu onnxruntime-ep-webgpu RX 580 gfx803 RADV Jina embeddings api_embeddings.py JINA_GPU_VENDOR",
+    "expected_cluster": "server-engine",
+    "expected_files": [
+      "apps/cli/dist/api_embeddings.py",
+      "packages/server/src/embeddings/jinaServerManager.ts",
+      "packages/server/src/embeddings/SPEC.md"
+    ],
+    "expected_symbols": [
+      "register_webgpu_plugin",
+      "detect_providers",
+      "JINA_GPU_VENDOR"
+    ],
+    "ground_truth": "ONNX Runtime não possui EP Vulkan nativo. No CachyOS com RX 580/Polaris (gfx803), ROCm moderno não suporta a GPU. Instale onnxruntime-ep-webgpu no venv do Jina, registre o plugin via ort.register_execution_provider_library e crie a sessão com add_provider_for_devices; Dawn usa Vulkan/RADV no Linux. Em api_embeddings.py, JINA_GPU_VENDOR=vulkan fixa o caminho, rx580 tenta AMD nativo e depois Vulkan, auto já seleciona WebGPU quando é o único EP GPU. /health reporta provider WebGpuExecutionProvider e gpu true. Benchmark real: 9.9x a 23.9x mais rápido que CPU."
+  },
+  {
+    "id": "tc_39_server-engine_resolvereindexscript",
+    "question": "Como fazer o botão de reindex do ThinkRail funcionar no desktop empacotado sem node_modules?",
+    "query": "hermes.reindexProject resolveReindexScript preBuild rag-reindex.js runtime scripts bun build typescript import.meta.url",
+    "expected_cluster": "server-engine",
+    "expected_files": [
+      "packages/server/src/host/hermes.ts",
+      "packages/server/src/buildSupport.ts",
+      "apps/desktop/preBuild.ts"
+    ],
+    "expected_symbols": [
+      "resolveReindexScript",
+      "STAGED_REINDEX_SCRIPT_ROUTE",
+      "resolveBuildRuntimeSources"
+    ],
+    "ground_truth": "O host lança scripts/rag-reindex.ts como subprocesso Bun. No artefato desktop, preBuild deve empacotar o script com bun build (rag-reindex.js, typescript inlined) em runtime/scripts/, pois o .ts cru falha sem node_modules. resolveReindexScript deve incluir um candidato relativo a import.meta.url do host bundle (./scripts/rag-reindex.js); caminhos ../../../runtime apontam fora do app. Validado por smoke:desktop e execução isolada do bundle."
+  },
+  {
+    "id": "tc_40_web-ui_gethermesvectorgraph",
+    "question": "Qual o plano para RAG atômico no ThinkRail garantindo que botões do grafo usem retrieval unificado sem regressão?",
+    "query": "rag atomico NeuralCorePanel searchGraphNodes getNodeChunks atomicQuery RRF cursor opaco não regressão",
+    "expected_cluster": "web-ui",
+    "expected_files": [
+      "rag-atomic-plan.md",
+      "apps/web/src/panels/NeuralCorePanel.tsx",
+      "packages/server/src/host/hermes.ts",
+      "packages/contracts/src/hermes.ts"
+    ],
+    "expected_symbols": [
+      "getHermesVectorGraph",
+      "searchHermesGraphNodes",
+      "getHermesNodeChunks",
+      "useNeuralCoreState"
+    ],
+    "ground_truth": "Plano em 6 fases: F0 SPEC de neural-core e contratos HermesAtomicQueryInput/Result com queryId; F1 motor único de retrieval em hermesSearch.ts com FTS5+cosine via RRF e flag HERMES_VECTOR_FUSION; F2 RPC hermes.atomicQuery com cursor opaco slug|lastRowid|indexedAt e retry no transporte; F3 migração dos botões para useHermesAtomicActions com estado transacional e checagem de freshness antes de reindex; F4 gates de não-regressão (precision>=65%, hit rate>=82%, 1 RPC por intenção, 0 LIKE no default); F5 reindex incremental e curadoria."
+  },
+  {
+    "id": "tc_41_atomic_query_cursor",
+    "question": "Como a RPC hermes.atomicQuery pagina o grafo sem duplicar nós durante uma reindexação concorrente?",
+    "query": "atomicQuery cursor opaco lastRowid indexedAt paginação grafo sem duplicatas",
+    "expected_cluster": "server-engine",
+    "expected_files": [
+      "packages/shared/src/hermesSearch.ts",
+      "packages/server/src/host/hermes.ts",
+      "apps/web/src/panels/NeuralCorePanel.tsx"
+    ],
+    "expected_symbols": [
+      "encodeCursor",
+      "decodeCursor",
+      "getHermesAtomicQuery",
+      "loadVectorGraph"
+    ],
+    "ground_truth": "O host codifica slug|lastRowid|indexedAt em base64url; a listagem do grafo usa rowid > lastRowid em vez de OFFSET, e a UI deduplica por id ao mesclar lotes, garantindo zero sobreposição."
+  },
+  {
+    "id": "tc_42_rrf_vs_lexical",
+    "question": "Onde o ranking FTS5 + cosine + RRF é compartilhado entre o MCP code_search e o grafo da UI?",
+    "query": "FTS5 cosine RRF code_search motor compartilhado searchUnified hermesSearch",
+    "expected_cluster": "shared-utils",
+    "expected_files": [
+      "packages/shared/src/hermesSearch.ts",
+      "apps/cli/scripts/hermes-mcp-server.ts",
+      "packages/server/src/host/hermes.ts"
+    ],
+    "expected_symbols": [
+      "searchUnified",
+      "rrf",
+      "cosine",
+      "handleCodeSearch"
+    ],
+    "ground_truth": "O motor vive em @thinkrail/shared/hermesSearch: normalizeQuery/toFtsQuery, cosine e rrf (K=60) são usados tanto por handleCodeSearch do MCP quanto por getHermesAtomicQuery do host; LIKE só no fallback."
+  },
+  {
+    "id": "tc_43_button_freshness",
+    "question": "Qual botão do painel Hermes evita reindexar quando não há arquivos alterados?",
+    "query": "checkProjectFreshness handleStartReindex botão reindex projeto Hermes stale",
+    "expected_cluster": "web-ui",
+    "expected_files": [
+      "apps/web/src/panels/hermes/HermesProjectsView.tsx",
+      "packages/server/src/host/hermes.ts"
+    ],
+    "expected_symbols": [
+      "handleStartReindex",
+      "checkHermesProjectsFreshness"
+    ],
+    "ground_truth": "handleStartReindex consulta o resultado de hermes.checkProjectFreshness e, se o projeto possui banco e não está stale, exibe aviso e não dispara hermes.reindexProject."
+  },
+  {
+    "id": "tc_44_shared-utils_searchunified",
+    "question": "Como o ThinkRail unifica o retrieval atômico do grafo e do MCP code_search sem regressão e certifica o binário desktop?",
+    "query": "hermes.atomicQuery searchUnified RRF FTS5 cursor opaco reindex incremental desktop build",
+    "expected_cluster": "shared-utils",
+    "expected_files": [
+      "packages/shared/src/hermesSearch.ts",
+      "packages/server/src/host/hermes.ts",
+      "apps/cli/scripts/hermes-mcp-server.ts",
+      "apps/web/src/panels/neural-core/useHermesAtomicActions.ts",
+      "scripts/rag-benchmark-suite.ts"
+    ],
+    "expected_symbols": [
+      "searchUnified",
+      "getHermesAtomicQuery",
+      "handleCodeSearch",
+      "encodeCursor",
+      "decodeCursor",
+      "run"
+    ],
+    "ground_truth": "O motor único @thinkrail/shared/hermesSearch faz FTS5 + cosine Jina/Vulkan com RRF K=60 e pathContains; a RPC hermes.atomicQuery e o MCP code_search usam o mesmo motor; o cursor base64url slug|lastRowid|indexedAt substitui OFFSET; a UI usa retry/dedupe por queryId; reindex incremental e benchmark 43 casos保持稳定 (Hit 84%, Precision 68%, MRR 0.81, economia 77%)."
+  },
+  {
+    "id": "tc_45_server-engine_testhermesconnection",
+    "question": "Por que o servidor Hermes MCP aparece offline com timeout de handshake embora o runtime Bun funcione?",
+    "query": "Hermes MCP timeout handshake Bun spawn process.cwd resolveRunnerScript testHermesConnection",
+    "expected_cluster": "server-engine",
+    "expected_files": [
+      "packages/server/src/host/hermes.ts",
+      "packages/server/src/host/server.ts",
+      "apps/cli/scripts/hermes-mcp-server.ts",
+      "apps/web/src/panels/HermesMcpPanel.tsx"
+    ],
+    "expected_symbols": [
+      "testHermesConnection",
+      "resolveRunnerScript",
+      "createServer",
+      "handleMessage"
+    ],
+    "ground_truth": "O servidor Bun responde initialize e tools/list em ~23ms quando executado diretamente. O host não inicia um MCP persistente no boot: hermes.testConnection cria um subprocesso descartável somente sob demanda, usa resolução heurística de Bun/runner e process.cwd(), e aplica timeout único fixo de 3s que mistura spawn, startup e handshake. O diagnóstico deve separar essas fases e iniciar o runtime Bun no boot ou representar estado starting de forma assíncrona."
   }
 ]

@@ -2,6 +2,22 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { selectActiveWorkspace, useAppStore } from "@/store";
 import type { NeuralActivityState, NeuralTelemetryState } from "./types";
 
+const RAG_TOOLS = new Set([
+	"code_search",
+	"ast_predict_context",
+	"ast_skeleton_tree",
+	"ast_impact",
+	"memory_search",
+	"cindy_search",
+	"spec_grep",
+]);
+
+function resolveToolName(raw: string): string {
+	if (!raw.startsWith("mcp__")) return raw;
+	const parts = raw.slice(5).split("__");
+	return parts.slice(1).join("__") || parts[0] || raw;
+}
+
 export function useNeuralCoreState() {
 	const activeWorkspace = useAppStore(selectActiveWorkspace);
 	const mcpMetrics = useAppStore((s) => s.mcpTelemetry.metrics);
@@ -28,7 +44,7 @@ export function useNeuralCoreState() {
 			if (firstKey && activeCalls[firstKey]) {
 				activity = "tool_exec";
 				intensity = 1.0;
-				activeToolName = activeCalls[firstKey].toolName;
+				activeToolName = resolveToolName(activeCalls[firstKey].toolName);
 				toolArgs = activeCalls[firstKey].args;
 			}
 		} else if (mcpMetrics.length > 0) {
@@ -38,7 +54,7 @@ export function useNeuralCoreState() {
 				if (age < 5000) {
 					activity = latest.status === "error" ? "error" : "tool_exec";
 					intensity = Math.max(0.2, 1.0 - age / 5000);
-					activeToolName = latest.toolName || latest.tool;
+					activeToolName = resolveToolName(latest.tool || latest.toolName || "");
 					toolArgs = latest.args;
 				}
 			}
@@ -50,16 +66,16 @@ export function useNeuralCoreState() {
 
 		// Extrai ferramentas de código do chat (read, edit, write, ast, rag) e identifica o arquivo/classe pivô
 		if (activeToolName) {
-			const toolLower = activeToolName.toLowerCase().trim();
-			if (toolLower === "read" || toolLower.endsWith(":read")) {
+			const toolName = activeToolName.toLowerCase().trim();
+			if (toolName === "read" || toolName.endsWith(":read")) {
 				activeChatTool = "read";
-			} else if (toolLower === "edit" || toolLower.endsWith(":edit")) {
+			} else if (toolName === "edit" || toolName.endsWith(":edit")) {
 				activeChatTool = "edit";
-			} else if (toolLower === "write" || toolLower.endsWith(":write")) {
+			} else if (toolName === "write" || toolName.endsWith(":write")) {
 				activeChatTool = "write";
-			} else if (toolLower.includes("ast_")) {
+			} else if (toolName.startsWith("ast_")) {
 				activeChatTool = "ast";
-			} else if (toolLower.includes("code_search") || toolLower.includes("cindy_search")) {
+			} else if (toolName === "code_search" || toolName === "cindy_search") {
 				activeChatTool = "rag";
 			}
 
@@ -92,18 +108,10 @@ export function useNeuralCoreState() {
 
 		// Extrai query/símbolo se for ferramenta RAG do Hermes ou Cindy
 		if (activeToolName) {
-			const lower = activeToolName.toLowerCase();
-			if (
-				lower.includes("code_search") ||
-				lower.includes("ast_predict") ||
-				lower.includes("ast_skeleton") ||
-				lower.includes("ast_impact") ||
-				lower.includes("memory_search") ||
-				lower.includes("cindy_search") ||
-				lower.includes("spec_grep")
-			) {
+			const toolName = activeToolName.toLowerCase();
+			if (RAG_TOOLS.has(toolName)) {
 				isRagSearching = true;
-				activeRagToolName = activeToolName.split("__").pop() || activeToolName;
+				activeRagToolName = toolName;
 				if (toolArgs && typeof toolArgs === "object") {
 					activeRagQuery =
 						toolArgs.query ||

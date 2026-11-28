@@ -1,6 +1,13 @@
 {
 	"$schema": "https://turbo.build/schema.json",
-	"globalPassThroughEnv": ["THINKRAIL_*", "PI_CODING_AGENT_DIR"],
+	"globalPassThroughEnv": [
+		"THINKRAIL_*",
+		"PI_CODING_AGENT_DIR",
+		"USERPROFILE",
+		"EMBEDDINGS_URL",
+		"HERMES_*",
+		"JINA_*"
+	],
 	"globalDependencies": ["patches/**"],
 	"tasks": {
 		"build": {

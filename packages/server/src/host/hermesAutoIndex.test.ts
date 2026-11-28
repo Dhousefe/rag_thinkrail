@@ -11,9 +11,18 @@ import {
 	getHermesClassStats,
 	getHermesVectorGraph,
 	listHermesProjects,
+	resolveReindexScript,
 } from "./hermes";
 
 describe("Hermes RAG Auto-Index e Portabilidade", () => {
+	it("resolve o runner de reindexação no checkout", () => {
+		const script = resolveReindexScript();
+		expect(script).not.toBeNull();
+		if (!script) throw new Error("runner não resolvido");
+		expect(existsSync(script)).toBe(true);
+		expect(script).toContain("rag-reindex.");
+	});
+
 	let testHermesHome: string;
 	let originalHermesHome: string | undefined;
 

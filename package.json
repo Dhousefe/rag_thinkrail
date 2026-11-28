@@ -49,8 +49,8 @@
 	},
 	"type": "module",
 	"scripts": {
-		"rag:reindex": "scripts/rag-reindex.bat",
-		"rag:cindy:reindex": "scripts/rag-cindy-reindex.bat",
+		"rag:reindex": "bun scripts/rag-reindex.ts",
+		"rag:cindy:reindex": "bun scripts/rag-reindex.ts --project cindy",
 		"cindy:sync-skills": "bun scripts/cindy-sync-skills.ts",
 		"rag:prune": "bun scripts/rag-prune.ts",
 		"rag:status": "bun scripts/rag-status.ts",

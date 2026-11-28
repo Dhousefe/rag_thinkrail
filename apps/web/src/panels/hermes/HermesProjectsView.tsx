@@ -86,7 +86,8 @@ export function HermesProjectsView() {
 						const wsId = store.activeWorkspaceId;
 						const chatTab = wsId ? selectWorkspaceChatTab(store, wsId) : null;
 						if (chatTab) {
-							const promptText = `[ALERTA DE RAG DESATUALIZADO]: O projeto Hermes "${p.name}" (${p.slug}) possui ${p.changedFilesCount} arquivo(s) modificado(s) após a última indexação.\n` +
+							const promptText =
+								`[ALERTA DE RAG DESATUALIZADO]: O projeto Hermes "${p.name}" (${p.slug}) possui ${p.changedFilesCount} arquivo(s) modificado(s) após a última indexação.\n` +
 								`Para garantir que as buscas semânticas tragam código quente, execute a reindexação com:\n` +
 								`\`${p.suggestedCommand}\``;
 
@@ -142,10 +143,14 @@ export function HermesProjectsView() {
 				setHermesIndexingProgress(progress);
 				if (
 					progress.status === "completed" ||
+					progress.status === "error" ||
 					(!progress.isIndexing && progress.percentage >= 100 && progress.status !== "idle")
 				) {
-					if (progress.projectSlug) {
+					if (progress.projectSlug && progress.status !== "error") {
 						finishHermesIndexing(progress.projectSlug);
+					}
+					if (progress.status === "error") {
+						setHermesIndexingProgress({ isIndexing: false });
 					}
 					void loadProjects();
 				}
@@ -270,6 +275,15 @@ export function HermesProjectsView() {
 			return;
 		}
 
+		const freshItem = freshness?.projects.find((item) => item.slug === project.slug);
+		if (freshness && freshItem && !freshItem.isStale && project.hasDb) {
+			toast.info(
+				"Índice já atualizado",
+				`O projeto "${project.slug}" não possui arquivos alterados. Reindexação ignorada.`,
+			);
+			return;
+		}
+
 		startHermesIndexing(project.slug, 100);
 
 		try {
@@ -283,6 +297,11 @@ export function HermesProjectsView() {
 				})
 				.catch((err) => {
 					const msg = err instanceof Error ? err.message : String(err);
+					setHermesIndexingProgress({
+						isIndexing: false,
+						status: "error",
+						error: msg,
+					});
 					toast.error(`Falha no processo de reindexação: ${msg}`);
 				});
 			toast.success(`Indexação iniciada para o projeto "${project.slug}".`);
@@ -519,7 +538,8 @@ export function HermesProjectsView() {
 											{isStale ? (
 												<span className="rounded-md px-6 py-2 tr-text-metadata bg-feedback-error-subtle text-feedback-error border border-feedback-error flex items-center gap-4">
 													<RiAlertLine className="size-12" />
-													Código Desatualizado ({freshnessItem?.changedFilesCount} alterado{freshnessItem?.changedFilesCount === 1 ? "" : "s"})
+													Código Desatualizado ({freshnessItem?.changedFilesCount} alterado
+													{freshnessItem?.changedFilesCount === 1 ? "" : "s"})
 												</span>
 											) : isActive ? (
 												<span className="rounded-md px-6 py-2 tr-text-metadata bg-primary text-text-default">

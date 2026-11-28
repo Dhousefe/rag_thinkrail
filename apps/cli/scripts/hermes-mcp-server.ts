@@ -6,11 +6,22 @@
  * Fornece ferramentas completas de RAG com resposta em milissegundos.
  */
 
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import {
+	cpSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { Database } from "bun:sqlite";
+import { searchUnified } from "@thinkrail/shared/hermesSearch";
 
 const userHome = process.env.USERPROFILE || homedir();
 const hermesHome = join(userHome, ".hermes");
@@ -58,7 +69,12 @@ function getActiveSlugs(): string[] {
 	return ["project-thinkrail"];
 }
 
-function getAvailableProjects(): Array<{ slug: string; path: string; hasDb: boolean; sizeKb: number }> {
+function getAvailableProjects(): Array<{
+	slug: string;
+	path: string;
+	hasDb: boolean;
+	sizeKb: number;
+}> {
 	if (!existsSync(projectsDir)) return [];
 	try {
 		const entries = readdirSync(projectsDir, { withFileTypes: true });
@@ -92,121 +108,72 @@ interface SearchHit {
 	content: string;
 }
 
-// Busca de código com FTS5 e RRF multi-projeto (com suporte a filtro de cluster/nó L2)
-function handleCodeSearch(query: string, limit = 10, clusterId?: string): string {
+// Busca de código com FTS5 + cosine + RRF multi-projeto via motor atômico compartilhado.
+async function handleCodeSearch(query: string, limit = 10, clusterId?: string): Promise<string> {
 	const slugs = getActiveSlugs();
-	const cleanQuery = query.trim().replace(/["\*\^\:\(\)]/g, " ").trim();
-	const terms = cleanQuery.split(/\s+/).filter(Boolean);
-	const ftsQuery = terms.length > 0 ? terms.map((t) => `"${t}"`).join(" AND ") : cleanQuery;
-
 	const clusterPatterns: Record<string, string> = {
-		"web-ui": "%apps/web%",
-		"cli-host": "%apps/cli%",
-		"desktop": "%apps/desktop%",
-		"server-engine": "%packages/server%",
-		"contracts": "%packages/contracts%",
-		"renderers": "%packages/resource-renderers%",
-		"ui-kit": "%packages/ui%",
-		"shared-utils": "%packages/shared%",
-		"locales": "%packages/locales%",
-		"e2e-tests": "%e2e%",
-		"root": "%",
+		"web-ui": "apps/web",
+		"cli-host": "apps/cli",
+		desktop: "apps/desktop",
+		"server-engine": "packages/server",
+		contracts: "packages/contracts",
+		renderers: "packages/resource-renderers",
+		"ui-kit": "packages/ui",
+		"shared-utils": "packages/shared",
+		locales: "packages/locales",
+		"e2e-tests": "e2e",
+		root: "",
 	};
-
-	const filterPattern = clusterId ? (clusterPatterns[clusterId.toLowerCase()] || `%${clusterId}%`) : null;
-
-	const allHits: SearchHit[] = [];
-
+	const clusterNeedle = clusterId ? (clusterPatterns[clusterId.toLowerCase()] ?? clusterId) : null;
+	const dbs: Array<{ db: Database; projectSlug: string }> = [];
 	for (const slug of slugs) {
 		const dbPath = join(projectsDir, slug, "hermes.db");
 		if (!existsSync(dbPath)) continue;
-
 		try {
-			const db = new Database(dbPath, { readonly: true });
-			let rows: any[] = [];
-
-			try {
-				if (filterPattern) {
-					rows = db
-						.query(
-							`SELECT c.path, c.start_line, c.end_line, c.content, c.qualified_name, c.signature, rank
-               FROM l2j_chunk_fts fts
-               JOIN l2j_chunks c ON fts.rowid = c.rowid
-               WHERE l2j_chunk_fts MATCH ? AND (c.path LIKE ? OR replace(c.path, '\\', '/') LIKE ?)
-               ORDER BY rank
-               LIMIT ?`,
-						)
-						.all(ftsQuery, filterPattern, filterPattern, limit * 2);
-				} else {
-					rows = db
-						.query(
-							`SELECT c.path, c.start_line, c.end_line, c.content, c.qualified_name, c.signature, rank
-               FROM l2j_chunk_fts fts
-               JOIN l2j_chunks c ON fts.rowid = c.rowid
-               WHERE l2j_chunk_fts MATCH ?
-               ORDER BY rank
-               LIMIT ?`,
-						)
-						.all(ftsQuery, limit * 2);
-				}
-			} catch {
-				// Fallback via LIKE direto em l2j_chunks
-				const likePattern = `%${terms[0] || query}%`;
-				if (filterPattern) {
-					rows = db
-						.query(
-							`SELECT c.path, c.start_line, c.end_line, c.content, c.qualified_name, c.signature, -1.0 as rank
-               FROM l2j_chunks c
-               WHERE (c.content LIKE ? OR c.qualified_name LIKE ?) AND (c.path LIKE ? OR replace(c.path, '\\', '/') LIKE ?)
-               LIMIT ?`,
-						)
-						.all(likePattern, likePattern, filterPattern, filterPattern, limit);
-				} else {
-					rows = db
-						.query(
-							`SELECT c.path, c.start_line, c.end_line, c.content, c.qualified_name, c.signature, -1.0 as rank
-               FROM l2j_chunks c
-               WHERE c.content LIKE ? OR c.qualified_name LIKE ?
-               LIMIT ?`,
-						)
-						.all(likePattern, likePattern, limit);
-				}
-			}
-
-			rows.forEach((r, idx) => {
-				const rrfScore = 1.0 / (60 + (idx + 1));
-				allHits.push({
-					project: slug,
-					score: rrfScore,
-					path: r.path || "",
-					startLine: r.start_line,
-					endLine: r.end_line,
-					qualifiedName: r.qualified_name || "",
-					signature: r.signature || "",
-					content: r.content || "",
-				});
-			});
-
-			db.close();
+			dbs.push({ db: new Database(dbPath, { readonly: true }), projectSlug: slug });
 		} catch (err) {
-			process.stderr.write(`[Hermes-MCP-WARN] Erro ao pesquisar no projeto ${slug}: ${err}\n`);
+			process.stderr.write(`[Hermes-MCP-WARN] Erro ao abrir ${slug}: ${err}\n`);
 		}
 	}
+	if (dbs.length === 0) {
+		return `Nenhum código encontrado para: "${query}" nos projetos ativos (${slugs.join(", ")}).`;
+	}
+
+	const outcome = await searchUnified(dbs, {
+		query,
+		limit: limit * 2,
+		...(clusterNeedle === null ? {} : { pathContains: clusterNeedle }),
+		embeddingsUrl: process.env.EMBEDDINGS_URL || "http://127.0.0.1:9085/api/embeddings",
+	});
+	for (const { db } of dbs) db.close();
+
+	const allHits: SearchHit[] = outcome.rows
+		.filter((row) => clusterNeedle === null || row.path.replace(/\\/g, "/").includes(clusterNeedle))
+		.map((row) => ({
+			project: row.projectSlug,
+			score: row.score,
+			path: row.path,
+			startLine: row.start_line,
+			endLine: row.end_line,
+			qualifiedName: row.qualified_name || "",
+			signature: row.signature || "",
+			content: row.content || "",
+		}));
 
 	if (allHits.length === 0) {
 		return `Nenhum código encontrado para: "${query}" nos projetos ativos (${slugs.join(", ")}).`;
 	}
 
-	allHits.sort((a, b) => b.score - a.score);
 	const selected = allHits.slice(0, limit);
-
 	const lines: string[] = [
 		`Resultados de code_search multi-projeto para "${query}" (${selected.length} de ${slugs.length} projetos ativos):`,
 		"",
 	];
 
 	selected.forEach((h, idx) => {
-		lines.push(`#${idx + 1} score=${h.score.toFixed(4)} [${h.project}] ${h.path}:${h.startLine ?? "?"}`);
+		lines.push(
+			`#${idx + 1} score=${h.score.toFixed(4)} [${h.project}] ${h.path}:${h.startLine ?? "?"}`,
+		);
 		lines.push(`   ${h.qualifiedName} :: ${h.signature}`);
 		const preview = h.content
 			.split("\n")
@@ -216,6 +183,10 @@ function handleCodeSearch(query: string, limit = 10, clusterId?: string): string
 		lines.push(preview);
 		lines.push("");
 	});
+
+	if (outcome.source === "lexical") {
+		lines.push("_Aviso: busca lexical (embedding vetorial indisponível)_");
+	}
 
 	return lines.join("\n").trimEnd();
 }
@@ -234,7 +205,7 @@ function handleAstSkeletonTree(targetPath: string, project?: string): string {
 			const cleanPath = targetPath.replace(/^.*[\\/]/, "");
 			const symbols = db
 				.query(
-					`SELECT s.kind, s.qualified_name, s.signature, s.start_line, s.end_line, f.path as file_path
+					`SELECT s.symbol_kind AS kind, s.qualified_name, s.signature, s.start_line, s.end_line, f.path as file_path
            FROM l2j_symbols s
            JOIN l2j_files f ON s.file_id = f.id
            WHERE f.path LIKE ? OR s.qualified_name LIKE ?
@@ -243,7 +214,7 @@ function handleAstSkeletonTree(targetPath: string, project?: string): string {
 				)
 				.all(`%${cleanPath}%`, `%${cleanPath}%`) as any[];
 
-		if (symbols.length > 0) {
+			if (symbols.length > 0) {
 				lines.push(`[${slug}] Estrutura AST para: ${targetPath}`);
 				let currentFile = "";
 				for (const sym of symbols) {
@@ -382,7 +353,9 @@ function handleGetProjectL0Index(project?: string): string {
 		}
 	}
 
-	lines.push("\nInstrução L0: Chame expand_graph_node(cluster_id) para explorar um domínio específico em L1.");
+	lines.push(
+		"\nInstrução L0: Chame expand_graph_node(cluster_id) para explorar um domínio específico em L1.",
+	);
 	return lines.join("\n");
 }
 
@@ -395,15 +368,15 @@ function handleExpandGraphNode(clusterId: string, project?: string): string {
 	const clusterPatterns: Record<string, string> = {
 		"web-ui": "%apps/web%",
 		"cli-host": "%apps/cli%",
-		"desktop": "%apps/desktop%",
+		desktop: "%apps/desktop%",
 		"server-engine": "%packages/server%",
-		"contracts": "%packages/contracts%",
-		"renderers": "%packages/resource-renderers%",
+		contracts: "%packages/contracts%",
+		renderers: "%packages/resource-renderers%",
 		"ui-kit": "%packages/ui%",
 		"shared-utils": "%packages/shared%",
-		"locales": "%packages/locales%",
+		locales: "%packages/locales%",
 		"e2e-tests": "%e2e%",
-		"root": "%",
+		root: "%",
 	};
 
 	const pattern = clusterPatterns[cleanId] || `%${cleanId}%`;
@@ -416,7 +389,7 @@ function handleExpandGraphNode(clusterId: string, project?: string): string {
 			const db = new Database(dbPath, { readonly: true });
 			const symbols = db
 				.query(
-					`SELECT s.kind, s.qualified_name, s.signature, s.start_line, s.end_line, f.path as file_path
+					`SELECT s.symbol_kind AS kind, s.qualified_name, s.signature, s.start_line, s.end_line, f.path as file_path
            FROM l2j_symbols s
            JOIN l2j_files f ON s.file_id = f.id
            WHERE (f.path LIKE ? OR replace(f.path, '\\', '/') LIKE ?)
@@ -448,7 +421,9 @@ function handleExpandGraphNode(clusterId: string, project?: string): string {
 		}
 	}
 
-	lines.push("\nInstrução L1: Chame code_search com escopo do símbolo ou nó desejado para obter L2.");
+	lines.push(
+		"\nInstrução L1: Chame code_search com escopo do símbolo ou nó desejado para obter L2.",
+	);
 	return lines.join("\n");
 }
 
@@ -512,10 +487,13 @@ async function handleFindSkills(query: string, limit = 10, minStars = 50): Promi
 		const ghToken = process.env.GITHUB_TOKEN;
 		if (ghToken) headers.Authorization = `token ${ghToken}`;
 
-		const res = await fetch(`https://api.github.com/search/repositories?q=${encQuery}&sort=stars&order=desc&per_page=${limit}`, {
-			headers,
-			signal: AbortSignal.timeout(12000),
-		});
+		const res = await fetch(
+			`https://api.github.com/search/repositories?q=${encQuery}&sort=stars&order=desc&per_page=${limit}`,
+			{
+				headers,
+				signal: AbortSignal.timeout(12000),
+			},
+		);
 		if (res.ok) {
 			const data: any = await res.json();
 			const items = data.items || [];
@@ -560,7 +538,9 @@ async function handleFindSkills(query: string, limit = 10, minStars = 50): Promi
 	if (hot.length > 0) {
 		lines.push("🔥 ALTAMENTE RECOMENDADOS (★10K+ — referência da comunidade):");
 		hot.forEach((r) => {
-			lines.push(`  • ${r.fullName} (★${r.stars.toLocaleString()})${r.installs > 0 ? ` | ${r.installs} installs` : ""}`);
+			lines.push(
+				`  • ${r.fullName} (★${r.stars.toLocaleString()})${r.installs > 0 ? ` | ${r.installs} installs` : ""}`,
+			);
 			if (r.description) lines.push(`    ${r.description.slice(0, 120)}`);
 			lines.push(`    URL: ${r.url}`);
 			lines.push(`    Comando Hermes: install_skill(repo_url="${r.url}")`);
@@ -572,7 +552,9 @@ async function handleFindSkills(query: string, limit = 10, minStars = 50): Promi
 	if (recommended.length > 0) {
 		lines.push("⭐ RECOMENDADOS (★1K-10K — validados pela comunidade):");
 		recommended.forEach((r) => {
-			lines.push(`  • ${r.fullName} (★${r.stars.toLocaleString()})${r.installs > 0 ? ` | ${r.installs} installs` : ""}`);
+			lines.push(
+				`  • ${r.fullName} (★${r.stars.toLocaleString()})${r.installs > 0 ? ` | ${r.installs} installs` : ""}`,
+			);
 			if (r.description) lines.push(`    ${r.description.slice(0, 120)}`);
 			lines.push(`    URL: ${r.url}`);
 			lines.push(`    Comando Hermes: install_skill(repo_url="${r.url}")`);
@@ -584,7 +566,9 @@ async function handleFindSkills(query: string, limit = 10, minStars = 50): Promi
 	if (standard.length > 0) {
 		lines.push("👍 OUTRAS SKILLS E REPOSITÓRIOS RELEVANTES:");
 		standard.forEach((r) => {
-			lines.push(`  • ${r.fullName} (★${r.stars})${r.installs > 0 ? ` | ${r.installs} installs` : ""}`);
+			lines.push(
+				`  • ${r.fullName} (★${r.stars})${r.installs > 0 ? ` | ${r.installs} installs` : ""}`,
+			);
 			if (r.description) lines.push(`    ${r.description.slice(0, 120)}`);
 			lines.push(`    URL: ${r.url}`);
 			lines.push("");
@@ -624,7 +608,9 @@ function generateAutoSkillMd(cloneDir: string, skillName: string, repoUrl: strin
 			const firstLines = readmeContent
 				.split("\n")
 				.map((l) => l.trim())
-				.filter((l) => l.length > 0 && !l.startsWith("#") && !l.startsWith("[") && !l.startsWith("!"))
+				.filter(
+					(l) => l.length > 0 && !l.startsWith("#") && !l.startsWith("[") && !l.startsWith("!"),
+				)
 				.slice(0, 3)
 				.join(" ");
 			if (firstLines) {
@@ -638,7 +624,11 @@ function generateAutoSkillMd(cloneDir: string, skillName: string, repoUrl: strin
 
 	try {
 		const files = readdirSync(cloneDir);
-		if (files.includes("pyproject.toml") || files.includes("requirements.txt") || files.includes("setup.py")) {
+		if (
+			files.includes("pyproject.toml") ||
+			files.includes("requirements.txt") ||
+			files.includes("setup.py")
+		) {
 			detectedStack = "Python";
 			usageHint = "Use Python/pip/uv to execute package tools, scripts or import the module.";
 		} else if (files.includes("package.json")) {
@@ -687,7 +677,11 @@ function handleInstallSkill(repoUrl: string, skillName?: string): string {
 	const cleanUrl = repoUrl.trim().replace(/\/+$/, "");
 	if (!cleanUrl) return "Erro: parâmetro 'repo_url' obrigatório.";
 
-	const rawName = cleanUrl.split("/").pop()?.replace(/\.git$/, "") || `skill_${Date.now()}`;
+	const rawName =
+		cleanUrl
+			.split("/")
+			.pop()
+			?.replace(/\.git$/, "") || `skill_${Date.now()}`;
 	const safeRepoName = rawName.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
 	const tmpCloneDir = join(userHome, `.hermes_clone_tmp_${safeRepoName}_${Date.now()}`);
 
@@ -710,13 +704,17 @@ function handleInstallSkill(repoUrl: string, skillName?: string): string {
 			targetDir = skillDirs[0];
 			const reqSkill = skillName?.trim();
 			if (reqSkill) {
-				const matched = skillDirs.find((d) => basename(d).toLowerCase().includes(reqSkill.toLowerCase()));
+				const matched = skillDirs.find((d) =>
+					basename(d).toLowerCase().includes(reqSkill.toLowerCase()),
+				);
 				if (matched) targetDir = matched;
 			}
 		} else {
 			// Auto-scaffolding: cria SKILL.md diretamente no repositório clonado
 			isAutoScaffolded = true;
-			const effectiveName = (skillName?.trim() || safeRepoName).toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+			const effectiveName = (skillName?.trim() || safeRepoName)
+				.toLowerCase()
+				.replace(/[^a-z0-9_-]/g, "-");
 			const scaffoldedContent = generateAutoSkillMd(tmpCloneDir, effectiveName, cleanUrl);
 			writeFileSync(join(tmpCloneDir, "SKILL.md"), scaffoldedContent, "utf8");
 		}
@@ -747,10 +745,14 @@ function handleInstallSkill(repoUrl: string, skillName?: string): string {
 		];
 
 		if (isAutoScaffolded) {
-			messages.push("✨ O repositório não possuía SKILL.md prévio. Um SKILL.md inteligente com documentação, stack detectada e instruções operacionais foi gerado automaticamente!");
+			messages.push(
+				"✨ O repositório não possuía SKILL.md prévio. Um SKILL.md inteligente com documentação, stack detectada e instruções operacionais foi gerado automaticamente!",
+			);
 		}
 
-		messages.push("A skill está agora ativa e disponível imediatamente nas conversas do Pi/ThinkRail.");
+		messages.push(
+			"A skill está agora ativa e disponível imediatamente nas conversas do Pi/ThinkRail.",
+		);
 
 		return messages.join("\n");
 	} catch (err: any) {
@@ -780,7 +782,9 @@ function handleManageSkills(action: string, skillName?: string): string {
 				.filter((e) => e.isDirectory() && existsSync(join(disabledSkillsDir, e.name, "SKILL.md")))
 				.map((e) => ({ name: e.name, active: false, path: join(disabledSkillsDir, e.name) }));
 
-			const all = [...activeEntries, ...disabledEntries].sort((a, b) => a.name.localeCompare(b.name));
+			const all = [...activeEntries, ...disabledEntries].sort((a, b) =>
+				a.name.localeCompare(b.name),
+			);
 
 			if (all.length === 0) {
 				return "Nenhuma skill encontrada em ~/.agents/skills/";
@@ -795,7 +799,9 @@ function handleManageSkills(action: string, skillName?: string): string {
 				lines.push(`${idx + 1}. ${statusTag} ${s.name}`);
 			});
 			lines.push("");
-			lines.push("Use action='disable' para desativar, action='enable' para ativar, ou action='remove' para excluir.");
+			lines.push(
+				"Use action='disable' para desativar, action='enable' para ativar, ou action='remove' para excluir.",
+			);
 			return lines.join("\n");
 		}
 
@@ -885,7 +891,9 @@ function handleUpsertChunk(params: any): string {
 		if (!chunkId) return "Erro: parâmetro 'chunk_id' obrigatório.";
 
 		const projectDir = join(projectsDir, project);
-		try { mkdirSync(projectDir, { recursive: true }); } catch {}
+		try {
+			mkdirSync(projectDir, { recursive: true });
+		} catch {}
 		const dbPath = join(projectDir, "hermes.db");
 
 		const db = new Database(dbPath);
@@ -946,7 +954,12 @@ function handleUpsertChunk(params: any): string {
 		const meta = params.metadata || {};
 		const filePath = (meta.path || meta.file || meta.filePath || "").toString();
 		const content = (params.content || params.text || "").toString();
-		const qualifiedName = (meta.qualified_name || meta.qualifiedName || meta.symbol || "").toString();
+		const qualifiedName = (
+			meta.qualified_name ||
+			meta.qualifiedName ||
+			meta.symbol ||
+			""
+		).toString();
 		const signature = (meta.signature || "").toString();
 		const startLine = meta.start_line || meta.startLine || null;
 		const endLine = meta.end_line || meta.endLine || null;
@@ -957,7 +970,9 @@ function handleUpsertChunk(params: any): string {
 		// Determina file_id como sha256(project|path) para compatibilidade com reindex
 		const fileIdSeed = `${project}|${filePath}`;
 		const fileId = createHash("sha256").update(fileIdSeed).digest("hex");
-		const fileSha = createHash("sha256").update(content || filePath).digest("hex");
+		const fileSha = createHash("sha256")
+			.update(content || filePath)
+			.digest("hex");
 
 		// Inserir/atualizar l2j_files (registro leve)
 		db.run(
@@ -967,8 +982,12 @@ function handleUpsertChunk(params: any): string {
 		);
 
 		// Remove qualquer chunk FTS pré-existente com mesmo id
-		try { db.run("DELETE FROM l2j_chunk_fts WHERE chunk_id = ?;", chunkId); } catch {}
-		try { db.run("DELETE FROM l2j_chunks WHERE id = ?;", chunkId); } catch {}
+		try {
+			db.run("DELETE FROM l2j_chunk_fts WHERE chunk_id = ?;", chunkId);
+		} catch {}
+		try {
+			db.run("DELETE FROM l2j_chunks WHERE id = ?;", chunkId);
+		} catch {}
 
 		// Insere o chunk principal
 		db.run(
@@ -989,8 +1008,10 @@ function handleUpsertChunk(params: any): string {
 				startLine,
 				endLine,
 				tokenEstimate,
-				(params.embedding_model || "jina-embeddings-v2-base-code"),
-				(params.embedding && Array.isArray(params.embedding)) ? params.embedding.length : (params.embedding_dim || 0),
+				params.embedding_model || "jina-embeddings-v2-base-code",
+				params.embedding && Array.isArray(params.embedding)
+					? params.embedding.length
+					: params.embedding_dim || 0,
 				now,
 			],
 		);
@@ -999,7 +1020,16 @@ function handleUpsertChunk(params: any): string {
 		db.run(
 			`INSERT INTO l2j_chunk_fts(chunk_id, project_name, file_id, path, qualified_name, signature, content, keywords)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
-			[chunkId, project, fileId, filePath || "", qualifiedName || filePath || "", signature || "", content || "", ""],
+			[
+				chunkId,
+				project,
+				fileId,
+				filePath || "",
+				qualifiedName || filePath || "",
+				signature || "",
+				content || "",
+				"",
+			],
 		);
 
 		// Se embedding fornecido, insere em l2j_embeddings_cache
@@ -1010,7 +1040,13 @@ function handleUpsertChunk(params: any): string {
 				// Use INSERT OR REPLACE para evitar UNIQUE constraint failures em cache_key
 				db.run(
 					`INSERT OR REPLACE INTO l2j_embeddings_cache(cache_key, model, dim, vector_blob, created_at) VALUES (?, ?, ?, ?, ?);`,
-					[chunkId, params.embedding_model || "jina-embeddings-v2-base-code", f32.length, blob, now],
+					[
+						chunkId,
+						params.embedding_model || "jina-embeddings-v2-base-code",
+						f32.length,
+						blob,
+						now,
+					],
 				);
 			} catch (e) {
 				// Não falha a operação principal de upsert de chunk se o blob falhar
@@ -1029,22 +1065,31 @@ function handleUpsertChunk(params: any): string {
 const TOOLS = [
 	{
 		name: "get_project_l0_index",
-		description: "CAMADA L0: Visão global ultra-compacta (< 250 tokens) de clusters e domínios do projeto para contenção de tokens.",
+		description:
+			"CAMADA L0: Visão global ultra-compacta (< 250 tokens) de clusters e domínios do projeto para contenção de tokens.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				project: { type: "string", description: "Slug do projeto (opcional, busca nos ativos se omitido)." },
+				project: {
+					type: "string",
+					description: "Slug do projeto (opcional, busca nos ativos se omitido).",
+				},
 			},
 		},
 		annotations: { readOnlyHint: true },
 	},
 	{
 		name: "expand_graph_node",
-		description: "CAMADA L1: Expande um cluster/sub-grafo específico (300-800 tokens) com assinaturas AST e interfaces.",
+		description:
+			"CAMADA L1: Expande um cluster/sub-grafo específico (300-800 tokens) com assinaturas AST e interfaces.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				cluster_id: { type: "string", description: "ID do cluster identificado em L0 (ex: 'web-ui', 'server-engine', 'contracts')." },
+				cluster_id: {
+					type: "string",
+					description:
+						"ID do cluster identificado em L0 (ex: 'web-ui', 'server-engine', 'contracts').",
+				},
 				project: { type: "string", description: "Slug do projeto (opcional)." },
 			},
 			required: ["cluster_id"],
@@ -1053,13 +1098,21 @@ const TOOLS = [
 	},
 	{
 		name: "code_search",
-		description: "CAMADA L2: Busca semântica + FTS5 + RRF cirúrgica, com suporte opcional a cluster_id para contenção estrita de tokens.",
+		description:
+			"CAMADA L2: Busca semântica + FTS5 + RRF cirúrgica, com suporte opcional a cluster_id para contenção estrita de tokens.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				query: { type: "string", description: "Termo de busca, método, classe ou padrão arquitetural." },
+				query: {
+					type: "string",
+					description: "Termo de busca, método, classe ou padrão arquitetural.",
+				},
 				limit: { type: "number", description: "Limite de resultados (padrão 10)." },
-				cluster_id: { type: "string", description: "Filtro de cluster L0 (ex: 'web-ui', 'server-engine', 'contracts') para isolamento estrito de contexto." },
+				cluster_id: {
+					type: "string",
+					description:
+						"Filtro de cluster L0 (ex: 'web-ui', 'server-engine', 'contracts') para isolamento estrito de contexto.",
+				},
 			},
 			required: ["query"],
 		},
@@ -1067,12 +1120,19 @@ const TOOLS = [
 	},
 	{
 		name: "ast_skeleton_tree",
-		description: "Retorna a estrutura arquitetural compacta (classes, métodos, assinaturas) de um arquivo ou caminho sem carregar corpos de métodos.",
+		description:
+			"Retorna a estrutura arquitetural compacta (classes, métodos, assinaturas) de um arquivo ou caminho sem carregar corpos de métodos.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				target_path: { type: "string", description: "Caminho ou nome do arquivo para inspecionar a AST." },
-				project: { type: "string", description: "Slug do projeto (opcional, busca nos ativos se omitido)." },
+				target_path: {
+					type: "string",
+					description: "Caminho ou nome do arquivo para inspecionar a AST.",
+				},
+				project: {
+					type: "string",
+					description: "Slug do projeto (opcional, busca nos ativos se omitido).",
+				},
 			},
 			required: ["target_path"],
 		},
@@ -1080,11 +1140,15 @@ const TOOLS = [
 	},
 	{
 		name: "ast_predict_context",
-		description: "Identifica callers (quem chama) e callees (quem é chamado) de um símbolo ou arquivo no grafo de dependências.",
+		description:
+			"Identifica callers (quem chama) e callees (quem é chamado) de um símbolo ou arquivo no grafo de dependências.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				target: { type: "string", description: "Nome do método, classe ou símbolo para prever o contexto." },
+				target: {
+					type: "string",
+					description: "Nome do método, classe ou símbolo para prever o contexto.",
+				},
 				project: { type: "string", description: "Slug do projeto (opcional)." },
 			},
 			required: ["target"],
@@ -1097,7 +1161,11 @@ const TOOLS = [
 		inputSchema: {
 			type: "object",
 			properties: {
-				action: { type: "string", enum: ["list", "activate", "deactivate"], description: "Ação a executar." },
+				action: {
+					type: "string",
+					enum: ["list", "activate", "deactivate"],
+					description: "Ação a executar.",
+				},
 				slug: { type: "string", description: "Slug do projeto para ativar/desativar." },
 			},
 			required: ["action"],
@@ -1106,13 +1174,21 @@ const TOOLS = [
 	},
 	{
 		name: "find_skills",
-		description: "Busca skills e repositórios relevantes por estrelas e installs no GitHub e skills.sh para o ThinkRail/Hermes.",
+		description:
+			"Busca skills e repositórios relevantes por estrelas e installs no GitHub e skills.sh para o ThinkRail/Hermes.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				query: { type: "string", description: "Termo de busca, stack ou tópico (ex: git workflow, prisma, react testing, devops)." },
+				query: {
+					type: "string",
+					description:
+						"Termo de busca, stack ou tópico (ex: git workflow, prisma, react testing, devops).",
+				},
 				limit: { type: "number", description: "Número máximo de resultados (padrão 10)." },
-				min_stars: { type: "number", description: "Filtro de estrelas mínimas no GitHub (padrão 50)." },
+				min_stars: {
+					type: "number",
+					description: "Filtro de estrelas mínimas no GitHub (padrão 50).",
+				},
 			},
 			required: ["query"],
 		},
@@ -1120,24 +1196,39 @@ const TOOLS = [
 	},
 	{
 		name: "install_skill",
-		description: "Instala uma Agent Skill no ThinkRail clonando repositório GitHub e copiando o SKILL.md para ~/.agents/skills/.",
+		description:
+			"Instala uma Agent Skill no ThinkRail clonando repositório GitHub e copiando o SKILL.md para ~/.agents/skills/.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				repo_url: { type: "string", description: "URL do repositório GitHub da skill (ex: https://github.com/owner/repo)." },
-				skill_name: { type: "string", description: "Nome da subpasta da skill (opcional, detecta automaticamente o SKILL.md)." },
+				repo_url: {
+					type: "string",
+					description: "URL do repositório GitHub da skill (ex: https://github.com/owner/repo).",
+				},
+				skill_name: {
+					type: "string",
+					description: "Nome da subpasta da skill (opcional, detecta automaticamente o SKILL.md).",
+				},
 			},
 			required: ["repo_url"],
 		},
 	},
 	{
 		name: "manage_skills",
-		description: "Gerencia skills no ThinkRail: listar com status (ativas/desativadas), ativar, desativar ou remover.",
+		description:
+			"Gerencia skills no ThinkRail: listar com status (ativas/desativadas), ativar, desativar ou remover.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				action: { type: "string", enum: ["list", "enable", "disable", "remove"], description: "Ação a executar." },
-				skill_name: { type: "string", description: "Nome da skill para ativar, desativar ou remover." },
+				action: {
+					type: "string",
+					enum: ["list", "enable", "disable", "remove"],
+					description: "Ação a executar.",
+				},
+				skill_name: {
+					type: "string",
+					description: "Nome da skill para ativar, desativar ou remover.",
+				},
 			},
 			required: ["action"],
 		},
@@ -1145,7 +1236,8 @@ const TOOLS = [
 	// escrita: upsert_chunk aceita { project, chunk_id, embedding, metadata, content }
 	{
 		name: "upsert_chunk",
-		description: "Escreve um chunk + embedding no Hermes DB (l2j_chunks + l2j_embeddings_cache) via MCP.",
+		description:
+			"Escreve um chunk + embedding no Hermes DB (l2j_chunks + l2j_embeddings_cache) via MCP.",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -1221,7 +1313,10 @@ function handleMessage(req: JsonRpcRequest) {
 					const res = handleUpsertChunk(args.arguments || args);
 					sendResponse(req.id, { content: [{ type: "text", text: res }], isError: false });
 				} catch (e: any) {
-					sendResponse(req.id, { content: [{ type: "text", text: `Erro ao executar upsert_chunk: ${e?.message || e}` }], isError: true });
+					sendResponse(req.id, {
+						content: [{ type: "text", text: `Erro ao executar upsert_chunk: ${e?.message || e}` }],
+						isError: true,
+					});
 				}
 				return;
 			}
@@ -1234,7 +1329,11 @@ function handleMessage(req: JsonRpcRequest) {
 					} else if (toolName === "expand_graph_node") {
 						resultText = handleExpandGraphNode(args.cluster_id || "", args.project);
 					} else if (toolName === "code_search") {
-						resultText = handleCodeSearch(args.query || "", args.limit || 10, args.cluster_id);
+						resultText = await handleCodeSearch(
+							args.query || "",
+							args.limit || 10,
+							args.cluster_id,
+						);
 					} else if (toolName === "ast_skeleton_tree") {
 						resultText = handleAstSkeletonTree(args.target_path || "", args.project);
 					} else if (toolName === "ast_predict_context") {
@@ -1242,7 +1341,11 @@ function handleMessage(req: JsonRpcRequest) {
 					} else if (toolName === "hermes_project_manager") {
 						resultText = handleProjectManager(args.action || "list", args.slug);
 					} else if (toolName === "find_skills") {
-						resultText = await handleFindSkills(args.query || "", args.limit || 10, args.min_stars ?? 50);
+						resultText = await handleFindSkills(
+							args.query || "",
+							args.limit || 10,
+							args.min_stars ?? 50,
+						);
 					} else if (toolName === "install_skill") {
 						resultText = handleInstallSkill(args.repo_url || "", args.skill_name);
 					} else if (toolName === "manage_skills") {
@@ -1265,7 +1368,9 @@ function handleMessage(req: JsonRpcRequest) {
 					});
 				} catch (callErr: any) {
 					sendResponse(req.id, {
-						content: [{ type: "text", text: `Erro ao executar ferramenta: ${callErr?.message || callErr}` }],
+						content: [
+							{ type: "text", text: `Erro ao executar ferramenta: ${callErr?.message || callErr}` },
+						],
 						isError: true,
 					});
 				}

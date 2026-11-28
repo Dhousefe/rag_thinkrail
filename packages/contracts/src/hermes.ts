@@ -254,6 +254,33 @@ export interface HermesGetNodeChunksResult {
 	totalChunks: number;
 }
 
+export type HermesAtomicIntent = "graph" | "search" | "node" | "stats";
+
+export interface HermesAtomicQueryInput {
+	intent: HermesAtomicIntent;
+	query?: string | undefined;
+	projectSlug?: string | undefined;
+	nodeId?: string | undefined;
+	path?: string | undefined;
+	cursor?: string | undefined;
+	limit?: number | undefined;
+	queryId?: string | undefined;
+	forceLexical?: boolean | undefined;
+}
+
+export interface HermesAtomicQueryResult {
+	queryId: string;
+	cursor?: string | undefined;
+	nodes: HermesVectorNode[];
+	edges: HermesVectorEdge[];
+	chunks: HermesChunkItem[];
+	stats: HermesClassStatsResult | null;
+	warnings: string[];
+	source: "vector" | "lexical" | "partial";
+	totalMatches: number;
+	projectSlug: string | null;
+}
+
 export interface HermesSearchGraphNodesInput {
 	query: string;
 	projectSlug?: string | undefined;
@@ -278,7 +305,7 @@ export interface HermesIndexingProgress {
 	elapsedMs: number;
 	estimatedRemainingMs: number | null;
 	currentFile?: string | undefined;
-	status?: "idle" | "scanning" | "indexing" | "completed" | "error" | undefined;
+	status?: "idle" | "scanning" | "indexing" | "completed" | "error" | "stopped" | undefined;
 	error?: string | undefined;
 }
 

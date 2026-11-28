@@ -84,6 +84,8 @@ import type {
 } from "./domain";
 import { isDelegationRunDetails } from "./domain";
 import type {
+	HermesAtomicQueryInput,
+	HermesAtomicQueryResult,
 	HermesCheckFreshnessResult,
 	HermesClassStatsResult,
 	HermesConnectionStatus,
@@ -453,10 +455,12 @@ export const WS_METHODS = {
 	hermesGetActiveProjects: "hermes.getActiveProjects",
 	hermesSetActiveProjects: "hermes.setActiveProjects",
 	hermesGetIndexingProgress: "hermes.getIndexingProgress",
+	hermesStopIndexing: "hermes.stopIndexing",
 	hermesGetClassStats: "hermes.getClassStats",
 	hermesGetVectorGraph: "hermes.getVectorGraph",
 	hermesSearchGraphNodes: "hermes.searchGraphNodes",
 	hermesGetNodeChunks: "hermes.getNodeChunks",
+	hermesAtomicQuery: "hermes.atomicQuery",
 	hermesCheckProjectFreshness: "hermes.checkProjectFreshness",
 	hermesFindSkills: "hermes.findSkills",
 	hermesInstallSkill: "hermes.installSkill",
@@ -1313,6 +1317,7 @@ export interface WsMethodMap {
 		result: HermesGetActiveProjectsResult;
 	};
 	"hermes.getIndexingProgress": { params: Record<string, never>; result: HermesIndexingProgress };
+	"hermes.stopIndexing": { params: Record<string, never>; result: HermesIndexingProgress };
 	"hermes.getClassStats": { params: HermesGetClassStatsInput; result: HermesClassStatsResult };
 	"hermes.getVectorGraph": { params: HermesGetVectorGraphInput; result: HermesVectorGraphSample };
 	"hermes.searchGraphNodes": {
@@ -1322,6 +1327,10 @@ export interface WsMethodMap {
 	"hermes.getNodeChunks": {
 		params: HermesGetNodeChunksInput;
 		result: HermesGetNodeChunksResult;
+	};
+	"hermes.atomicQuery": {
+		params: HermesAtomicQueryInput;
+		result: HermesAtomicQueryResult;
 	};
 	"hermes.checkProjectFreshness": {
 		params: { workspaceId?: string | undefined };

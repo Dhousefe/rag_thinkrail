@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Database } from "bun:sqlite";
@@ -8,18 +8,30 @@ const REPO_ROOT = resolve(__dirname, "..");
 
 // Caminhos padrão Hermes
 const home = process.env.USERPROFILE || process.env.HOME || "";
-const DB_PATH = join(
-	home,
-	".hermes",
-	"projects",
-	"project-thinkrail",
-	"hermes.db",
-);
+
+function resolveProjectSlug(explicit?: string): string {
+	if (explicit?.trim()) return explicit.trim();
+	if (process.env.HERMES_PROJECT?.trim()) return process.env.HERMES_PROJECT.trim();
+	try {
+		const active = JSON.parse(readFileSync(join(home, ".hermes", "active_projects.json"), "utf8")) as {
+			activeSlugs?: unknown;
+		};
+		const firstActive = Array.isArray(active.activeSlugs)
+			? active.activeSlugs.find((slug): slug is string => typeof slug === "string" && slug.trim().length > 0)
+			: undefined;
+		if (firstActive) return firstActive.trim();
+	} catch {}
+	return "project-thinkrail";
+}
+
+const args = process.argv.slice(2);
+const projectSlug = resolveProjectSlug(args[args.indexOf("--project") + 1]);
+const DB_PATH = join(home, ".hermes", "projects", projectSlug, "hermes.db");
 
 console.log("============================================================");
 console.log(" [RAG] Sincronização & Prune de Arquivos Órfãos");
 console.log("============================================================");
-console.log(` Projeto : project-thinkrail`);
+console.log(` Projeto : ${projectSlug}`);
 console.log(` Banco   : ${DB_PATH}`);
 console.log(` Raiz    : ${REPO_ROOT}`);
 console.log("============================================================\n");
@@ -38,7 +50,7 @@ db.run("PRAGMA foreign_keys = OFF;");
 const filesQuery = db.query(
 	"SELECT id, path FROM l2j_files WHERE project_name = ?;",
 );
-const rows = filesQuery.all("project-thinkrail") as Array<{
+const rows = filesQuery.all(projectSlug) as Array<{
 	id: string;
 	path: string;
 }>;

@@ -23,6 +23,7 @@ src/panels/branches.ts useBranchList
 src/panels/hermes/HermesProjectsView.tsx HermesProjectsView
 src/panels/hermes/HermesSkillsView.tsx HermesSkillsView
 src/panels/hermes/JinaServerManagerCard.tsx JinaServerManagerCard
+src/panels/neural-core/useHermesAtomicActions.ts useHermesAtomicActions
 src/panels/useBranchStatus.ts useBranchStatus
 src/panels/useLiveTabContent.ts useLiveTabContent
 src/panels/useWorkspaceRead.ts useWorkspaceRead

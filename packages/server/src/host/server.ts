@@ -140,6 +140,7 @@ import {
 	seedWorkspaceHead,
 	setWorkspacePublisher,
 } from "../workspaces";
+import { ensureJinaEmbeddingsServer } from "./hermes";
 import { BLOB_PREFIX, FILES_PREFIX, serveBlob, serveWorktreeFile } from "./fileRoutes";
 import { serveUserFonts } from "./fontRoutes";
 import { setFsNudgePublisher } from "./fsNudge";
@@ -270,6 +271,9 @@ function sameHostUpdateRelease(
 }
 
 export async function createServer(options: CreateServerOptions = {}): Promise<RunningServer> {
+	await ensureJinaEmbeddingsServer().catch((error) => {
+		log.warn("Jina embeddings startup failed; continuing in degraded mode", { error: String(error) });
+	});
 	await initializeJbcentralRuntime();
 	getConfig();
 	setPiTrustSeed(piTrustsProjectPath);

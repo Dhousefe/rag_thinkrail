@@ -14,6 +14,7 @@ import type { BundledExtensions } from "@thinkrail/server";
 import {
 	type BuildRuntimeSources,
 	resolveBuildRuntimeSources,
+	STAGED_REINDEX_SCRIPT_ROUTE,
 } from "@thinkrail/server/build-support";
 import { injectChunkId, type SourceMapJson } from "./src/runtimeSourceMap";
 import { ptyLibraryName, runtimeTarget } from "./src/runtimeTarget";
@@ -123,6 +124,9 @@ for (const helper of Object.values(sources.trashHelpers)) {
 	copyFileSync(helper, join(runtimeDir, basename(helper)));
 }
 if (process.platform !== "win32") chmodSync(join(runtimeDir, "macos-trash"), 0o755);
+const stagedReindexScript = join(runtimeDir, STAGED_REINDEX_SCRIPT_ROUTE);
+mkdirSync(join(stagedReindexScript, ".."), { recursive: true });
+runBun(["build", sources.reindexScript, "--target=bun", `--outfile=${stagedReindexScript}`]);
 
 try {
 	writeFileSync(

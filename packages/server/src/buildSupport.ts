@@ -34,9 +34,12 @@ export interface BuildRuntimeSources {
 		readonly macos: string;
 		readonly windows: string;
 	};
+	readonly reindexScript: string;
 }
 
 const require = createRequire(import.meta.url);
+
+export const STAGED_REINDEX_SCRIPT_ROUTE = "scripts/rag-reindex.js";
 
 function requiredPath(path: string): string {
 	if (!existsSync(path)) throw new Error(`required runtime source is missing: ${path}`);
@@ -81,5 +84,8 @@ export function resolveBuildRuntimeSources(): BuildRuntimeSources {
 			macos: requiredPath(join(trashLib, "macos-trash")),
 			windows: requiredPath(join(trashLib, "windows-trash.exe")),
 		},
+		reindexScript: requiredPath(
+			fileURLToPath(new URL("../../../scripts/rag-reindex.ts", import.meta.url)),
+		),
 	};
 }

@@ -32,7 +32,6 @@ import {
 import type {
 	HermesChunkItem,
 	HermesClassStatsResult,
-	HermesVectorGraphSample,
 	HermesVectorNode,
 } from "@thinkrail/contracts";
 import { Button } from "@thinkrail/ui/button";
@@ -57,6 +56,7 @@ import {
 import { computeSemanticFingerprint } from "./neural-core/geometry";
 import { NeuralCoreEngine } from "./neural-core/neuralEngine";
 import { resolvePivotNode } from "./neural-core/resolvePivotNode";
+import { useHermesAtomicActions } from "./neural-core/useHermesAtomicActions";
 import { useNeuralCoreState } from "./neural-core/useNeuralCoreState";
 import { openChatInTab, startChatInTab } from "./openChat";
 import { openFileInTab } from "./openTabs";
@@ -151,6 +151,7 @@ export function NeuralCorePanel() {
 	const hasDraggedRef = useRef<boolean>(false);
 
 	const { state, pulseKey } = useNeuralCoreState();
+	const { run: runAtomicQuery } = useHermesAtomicActions();
 	const [manualQuery, setManualQuery] = useState("");
 	const [isPaused, setIsPaused] = useState(false);
 	const [showFingerprintCard, setShowFingerprintCard] = useState(false);
@@ -226,8 +227,7 @@ export function NeuralCorePanel() {
 	const selectedProjectFilterRef = useRef<string>(initialHomeProjectSlug);
 	const hasUserExplicitlySelectedFilterRef = useRef<boolean>(false);
 	const initialHomeLoadedRef = useRef<boolean>(false);
-	const [, setBatchOffset] = useState(0);
-	const batchOffsetRef = useRef(0);
+	const batchCursorRef = useRef<string | undefined>(undefined);
 	const [hasMoreBatches, setHasMoreBatches] = useState(false);
 	const [totalAvailableNodes, setTotalAvailableNodes] = useState(0);
 	const [totalClassesCount, setTotalClassesCount] = useState(0);
@@ -258,7 +258,8 @@ export function NeuralCorePanel() {
 	const loadClassStats = useCallback(async () => {
 		setIsLoadingStats(true);
 		try {
-			const stats = await getTransport().request("hermes.getClassStats", {});
+			const result = await runAtomicQuery({ intent: "stats" });
+			const stats = result?.stats ?? null;
 			setClassStats(stats);
 			if (stats?.totals) {
 				setTotalClassesCount(stats.totals.totalClasses);
@@ -289,137 +290,127 @@ export function NeuralCorePanel() {
 		} finally {
 			setIsLoadingStats(false);
 		}
-	}, [activeWorkspace, activeProjectSlug]);
+	}, [activeWorkspace, activeProjectSlug, runAtomicQuery]);
 
 	// Carregamento dos vetores do banco SQLite hermes.db com suporte a lote (Batch Loader)
-	const loadVectorGraph = useCallback(async (reset = true, overrideSlug?: string) => {
-		if (!isMountedRef.current) return;
-		try {
-			setIsLoadingBatch(true);
-			const currentOffset = reset ? 0 : batchOffsetRef.current;
-			const currentFilter = selectedProjectFilterRef.current;
-			const targetSlug =
-				overrideSlug !== undefined
-					? overrideSlug === "all"
-						? undefined
-						: overrideSlug
-					: currentFilter === "all"
-						? undefined
-						: currentFilter;
-
-			// Retry resiliente contra oscilações transitórias de RPC / SQLite (até 3 tentativas)
-			let res: HermesVectorGraphSample | null = null;
-			let lastErr: unknown = null;
-			for (let attempt = 1; attempt <= 3; attempt++) {
-				try {
-					res = await getTransport().request("hermes.getVectorGraph", {
-						limit: 350,
-						offset: currentOffset,
-						batchSize: 350,
-						includeAllClasses: true,
-						projectSlug: targetSlug,
-					});
-					lastErr = null;
-					break;
-				} catch (rpcErr) {
-					lastErr = rpcErr;
-					if (attempt < 3 && isMountedRef.current) {
-						await new Promise((resolve) => setTimeout(resolve, attempt * 200));
-					}
-				}
-			}
-
-			if (lastErr) {
-				console.warn(
-					"[NeuralCorePanel] Falha após 3 tentativas no lote do grafo vetorial:",
-					lastErr,
-				);
-				if (autoStreamingRef.current) {
-					autoStreamingRef.current = false;
-					setIsAutoStreaming(false);
-					toast.error(
-						"Oscilação ao carregar lote de classes",
-						"Pausado. Clique em +350 para retomar.",
-					);
-				}
-				return;
-			}
-
+	const loadVectorGraph = useCallback(
+		async (reset = true, overrideSlug?: string) => {
 			if (!isMountedRef.current) return;
+			try {
+				setIsLoadingBatch(true);
+				const cursor = reset ? undefined : batchCursorRef.current;
+				const currentFilter = selectedProjectFilterRef.current;
+				const targetSlug =
+					overrideSlug !== undefined
+						? overrideSlug === "all"
+							? undefined
+							: overrideSlug
+						: currentFilter === "all"
+							? undefined
+							: currentFilter;
 
-			if (res && Array.isArray(res.nodes)) {
-				const normalizedNodes = normalizeNodes(res.nodes);
-				const hasMore = Boolean(res.hasMore && res.nodes.length > 0);
+				const res = await runAtomicQuery({
+					intent: "graph",
+					limit: 350,
+					cursor,
+					projectSlug: targetSlug,
+				});
 
-				if (reset) {
-					vectorNodesRef.current = normalizedNodes;
-					vectorEdgesRef.current = res.edges || [];
-					setVectorNodes(normalizedNodes);
-					setVectorEdges(res.edges || []);
-					const nextOffset = normalizedNodes.length;
-					batchOffsetRef.current = nextOffset;
-					setBatchOffset(nextOffset);
-					if (engineRef.current) {
-						engineRef.current.setVectorGraphData(normalizedNodes, res.edges || []);
+				if (!res) {
+					if (autoStreamingRef.current) {
+						autoStreamingRef.current = false;
+						setIsAutoStreaming(false);
+						toast.error(
+							"Oscilação ao carregar lote de classes",
+							"Pausado. Clique em +350 para retomar.",
+						);
 					}
-					// Ajusta o enquadramento inicial da câmera aos nós carregados para visualização ótima
-					if (res.nodes.length > 0 && cameraRef.current) {
-						const positions = res.nodes.map((n: HermesVectorNode) => n.position);
-						cameraRef.current.fitBounds(positions);
-					}
+					return;
+				}
 
-					// Auto-streaming seguro: se houver mais classes disponíveis para o projeto, ativa o streaming em lote
-					if (hasMore) {
-						autoStreamingRef.current = true;
-						setIsAutoStreaming(true);
-						setStreamSequence((s) => s + 1);
+				if (!isMountedRef.current) return;
+
+				if (Array.isArray(res.nodes)) {
+					const normalizedNodes = normalizeNodes(res.nodes);
+					const hasMore = Boolean(res.cursor && res.nodes.length > 0);
+					const loadedCount = reset
+						? normalizedNodes.length
+						: vectorNodesRef.current.length + normalizedNodes.length;
+
+					if (reset) {
+						vectorNodesRef.current = normalizedNodes;
+						vectorEdgesRef.current = res.edges || [];
+						setVectorNodes(normalizedNodes);
+						setVectorEdges(res.edges || []);
+						batchCursorRef.current = res.cursor;
+						if (engineRef.current) {
+							engineRef.current.setVectorGraphData(normalizedNodes, res.edges || []);
+						}
+						// Ajusta o enquadramento inicial da câmera aos nós carregados para visualização ótima
+						if (res.nodes.length > 0 && cameraRef.current) {
+							const positions = res.nodes.map((n: HermesVectorNode) => n.position);
+							cameraRef.current.fitBounds(positions);
+						}
+
+						// Auto-streaming seguro: se houver mais classes disponíveis para o projeto, ativa o streaming em lote
+						if (hasMore) {
+							autoStreamingRef.current = true;
+							setIsAutoStreaming(true);
+							setStreamSequence((s) => s + 1);
+						} else {
+							autoStreamingRef.current = false;
+							setIsAutoStreaming(false);
+						}
 					} else {
-						autoStreamingRef.current = false;
-						setIsAutoStreaming(false);
-					}
-				} else {
-					// Merge de nós preservando IDs únicos e remapeando arestas
-					setVectorNodes((prev) => {
-						const existing = new Set(prev.map((n) => n.id || n.path));
-						const fresh = normalizedNodes.filter((n) => !existing.has(n.id || n.path));
-						const merged = [...prev, ...fresh];
-						vectorNodesRef.current = merged;
-						return merged;
-					});
-					setVectorEdges((prev) => {
-						const mergedEdges = [...prev, ...(res.edges || [])];
-						vectorEdgesRef.current = mergedEdges;
-						return mergedEdges;
-					});
-					const nextOffset = batchOffsetRef.current + normalizedNodes.length;
-					batchOffsetRef.current = nextOffset;
-					setBatchOffset(nextOffset);
-					if (engineRef.current) {
-						engineRef.current.appendVectorGraphData(normalizedNodes, res.edges || []);
-					}
+						// Merge de nós preservando IDs únicos e remapeando arestas
+						setVectorNodes((prev) => {
+							const existing = new Set(prev.map((n) => n.id || n.path));
+							const fresh = normalizedNodes.filter((n) => !existing.has(n.id || n.path));
+							const merged = [...prev, ...fresh];
+							vectorNodesRef.current = merged;
+							return merged;
+						});
+						setVectorEdges((prev) => {
+							const mergedEdges = [...prev, ...(res.edges || [])];
+							vectorEdgesRef.current = mergedEdges;
+							return mergedEdges;
+						});
+						batchCursorRef.current = res.cursor;
+						if (engineRef.current) {
+							engineRef.current.appendVectorGraphData(normalizedNodes, res.edges || []);
+						}
 
-					if (!hasMore) {
-						autoStreamingRef.current = false;
-						setIsAutoStreaming(false);
-						toast.success("Todas as classes carregadas", `${nextOffset} nós na cena 3D`);
-					} else if (autoStreamingRef.current) {
-						setStreamSequence((s) => s + 1);
+						if (!hasMore) {
+							autoStreamingRef.current = false;
+							setIsAutoStreaming(false);
+							toast.success("Todas as classes carregadas", `${loadedCount} nós na cena 3D`);
+						} else if (autoStreamingRef.current) {
+							setStreamSequence((s) => s + 1);
+						}
+					}
+					setTotalChunks(res.stats?.totals?.totalChunks ?? 0);
+					setHasMoreBatches(hasMore);
+					setTotalAvailableNodes(res.stats?.totals?.totalClasses ?? 0);
+					if (res.stats?.totals?.totalClasses) {
+						setTotalClassesCount(res.stats.totals.totalClasses);
+					}
+					if (res.stats?.totals?.totalFiles) {
+						setTotalFilesCount(res.stats.totals.totalFiles);
+					}
+					if (res.warnings.some((warning) => warning !== "graph-scan-failed")) {
+						toast.warning("Busca do grafo em modo fallback", res.warnings.join(", "));
 					}
 				}
-				setTotalChunks(res.totalChunks);
-				setHasMoreBatches(hasMore);
-				setTotalAvailableNodes(res.totalAvailableNodes || res.totalChunks);
-				if (res.totalClasses) setTotalClassesCount(res.totalClasses);
-				if (res.totalFiles) setTotalFilesCount(res.totalFiles);
+			} catch (err) {
+				console.warn("[NeuralCorePanel] Erro ao carregar grafo vetorial:", err);
+			} finally {
+				if (isMountedRef.current) {
+					setIsLoadingBatch(false);
+				}
 			}
-		} catch (err) {
-			console.warn("[NeuralCorePanel] Erro ao carregar grafo vetorial:", err);
-		} finally {
-			if (isMountedRef.current) {
-				setIsLoadingBatch(false);
-			}
-		}
-	}, []);
+		},
+		[runAtomicQuery],
+	);
 
 	// Mudança de filtro de projeto (navegação global sem regressão)
 	const handleSelectProjectFilter = useCallback(
@@ -427,8 +418,7 @@ export function NeuralCorePanel() {
 			hasUserExplicitlySelectedFilterRef.current = true;
 			selectedProjectFilterRef.current = slug;
 			setSelectedProjectFilter(slug);
-			batchOffsetRef.current = 0;
-			setBatchOffset(0);
+			batchCursorRef.current = undefined;
 			setIsAutoStreaming(false);
 			autoStreamingRef.current = false;
 			await loadVectorGraph(true, slug);
@@ -683,30 +673,25 @@ export function NeuralCorePanel() {
 			// 2. Se o nó ainda não estiver no lote local da cena, busca no SQLite do Hermes RAG
 			const targetSlug = selectedProjectFilter === "all" ? undefined : selectedProjectFilter;
 
-			void getTransport()
-				.request("hermes.searchGraphNodes", {
+			void (async () => {
+				const res = await runAtomicQuery({
+					intent: "search",
 					query: filePath,
 					projectSlug: targetSlug,
 					limit: 1,
-				})
-				.then((res) => {
-					if (isCancelled) return;
-					if (res && Array.isArray(res.nodes) && res.nodes.length > 0) {
-						const injectedNode = normalizeNode(res.nodes[0]!);
-						setVectorNodes((prev) => {
-							if (prev.some((n) => n.id === injectedNode.id)) return prev;
-							const updated = [...prev, injectedNode];
-							if (engineRef.current) {
-								engineRef.current.appendVectorGraphData([injectedNode], []);
-							}
-							return updated;
-						});
-						applySelection(injectedNode);
-					}
-				})
-				.catch((err) => {
-					console.warn("[NeuralCorePanel] Erro ao buscar nó do chat no banco RAG:", err);
 				});
+				if (isCancelled || !res || res.nodes.length === 0) return;
+				const injectedNode = normalizeNode(res.nodes[0]!);
+				setVectorNodes((prev) => {
+					if (prev.some((n) => n.id === injectedNode.id)) return prev;
+					const updated = [...prev, injectedNode];
+					if (engineRef.current) {
+						engineRef.current.appendVectorGraphData([injectedNode], []);
+					}
+					return updated;
+				});
+				applySelection(injectedNode);
+			})();
 		}
 
 		return () => {
@@ -718,6 +703,7 @@ export function NeuralCorePanel() {
 		state.activeChatPivotClass,
 		vectorNodes,
 		selectedProjectFilter,
+		runAtomicQuery,
 	]);
 
 	// Ações Rápidas de Produtividade para o Provider e Desenvolvedor
@@ -920,50 +906,27 @@ export function NeuralCorePanel() {
 
 		const timer = setTimeout(async () => {
 			setIsSearchingRemote(true);
+			const targetSlug = selectedProjectFilter === "all" ? undefined : selectedProjectFilter;
 			try {
-				const [nodeRes, chunkRes] = await Promise.all([
-					getTransport().request("hermes.searchGraphNodes", {
-						query: q,
-						limit: 60,
-					}),
-					getTransport().request("hermes.getNodeChunks", {
-						path: q,
-						limit: 60,
-					}),
-				]);
-				if (nodeRes && Array.isArray(nodeRes.nodes)) {
-					setRemoteSearchMatches(nodeRes.nodes);
+				const res = await runAtomicQuery({
+					intent: "search",
+					query: q,
+					projectSlug: targetSlug,
+					limit: 60,
+				});
+				if (!res) return;
+				setRemoteSearchMatches(res.nodes);
+				setSearchChunks(res.chunks);
+				if (res.source === "lexical" || res.warnings.length > 0) {
+					toast.warning("Busca em modo lexical", res.warnings.join(", ") || "vetor indisponível");
 				}
-				// Mescla os chunks diretos com os chunks encontrados pela busca do hermes
-				const combinedChunks: HermesChunkItem[] = [];
-				const seenChunkIds = new Set<string>();
-
-				if (nodeRes && Array.isArray((nodeRes as any).chunks)) {
-					for (const c of (nodeRes as any).chunks) {
-						if (!seenChunkIds.has(c.id)) {
-							seenChunkIds.add(c.id);
-							combinedChunks.push(c);
-						}
-					}
-				}
-				if (chunkRes && Array.isArray(chunkRes.chunks)) {
-					for (const c of chunkRes.chunks) {
-						if (!seenChunkIds.has(c.id)) {
-							seenChunkIds.add(c.id);
-							combinedChunks.push(c);
-						}
-					}
-				}
-				setSearchChunks(combinedChunks);
-			} catch (err) {
-				console.warn("[NeuralCorePanel] Erro na busca remota de nós e chunks:", err);
 			} finally {
 				setIsSearchingRemote(false);
 			}
 		}, 180);
 
 		return () => clearTimeout(timer);
-	}, [manualQuery]);
+	}, [manualQuery, selectedProjectFilter, runAtomicQuery]);
 
 	// Ações de Câmera (Graphify navigation controls)
 	const handleZoomIn = () => {
@@ -1207,26 +1170,24 @@ export function NeuralCorePanel() {
 	const activeNode = inspectedNode || selectedNode;
 
 	// Carrega todos os chunks gravados no banco SQLite para a classe/nó ativo
-	const loadNodeChunks = useCallback(async (node: HermesVectorNode) => {
-		setIsLoadingNodeChunks(true);
-		try {
-			const res = await getTransport().request("hermes.getNodeChunks", {
-				nodeId: node.id,
-				path: node.path || node.relPath,
-				limit: 150,
-			});
-			if (res && Array.isArray(res.chunks)) {
-				setNodeChunks(res.chunks);
-			} else {
-				setNodeChunks([]);
+	const loadNodeChunks = useCallback(
+		async (node: HermesVectorNode) => {
+			setIsLoadingNodeChunks(true);
+			try {
+				const res = await runAtomicQuery({
+					intent: "node",
+					nodeId: node.id,
+					path: node.path || node.relPath,
+					projectSlug: node.projectSlug,
+					limit: 150,
+				});
+				setNodeChunks(res?.chunks ?? []);
+			} finally {
+				setIsLoadingNodeChunks(false);
 			}
-		} catch (err) {
-			console.warn("[NeuralCorePanel] Erro ao carregar chunks da classe:", err);
-			setNodeChunks([]);
-		} finally {
-			setIsLoadingNodeChunks(false);
-		}
-	}, []);
+		},
+		[runAtomicQuery],
+	);
 
 	useEffect(() => {
 		if (activeNode) {
@@ -1824,16 +1785,17 @@ export function NeuralCorePanel() {
 										} else if (chunk.path || chunk.relPath) {
 											// Se o nó ainda não estiver na cena, pesquisa dinamicamente para injetar e focar
 											const targetPath = chunk.path || chunk.relPath || "";
-											void getTransport()
-												.request("hermes.searchGraphNodes", {
+											void (async () => {
+												const res = await runAtomicQuery({
+													intent: "search",
 													query: chunk.qualifiedName || targetPath,
+													projectSlug: chunk.projectSlug,
 													limit: 1,
-												})
-												.then((res) => {
-													if (res && res.nodes && res.nodes[0]) {
-														handleFocusNode(res.nodes[0]);
-													}
 												});
+												if (res?.nodes[0]) {
+													handleFocusNode(res.nodes[0]);
+												}
+											})();
 										}
 										setActiveInfoTab("chunks");
 									}}

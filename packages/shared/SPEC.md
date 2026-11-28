@@ -31,6 +31,10 @@ bundled into `apps/web`. Exposed through explicit subpath exports, not a barrel.
   `@thinkrail/shared/paths` → the worktree-relative path conventions (`WORKSPACE_INTERNAL_DIR`,
   `WORKSPACE_CONTEXT_DIR`, `WORKSPACE_TODOS_DIR`);
   `@thinkrail/shared/codedError` → `CodedError` + `errorCodeOf()`;
+  `@thinkrail/shared/hermesSearch` → the single Hermes retrieval engine (`searchUnified()`, `normalizeQuery()`,
+  `toFtsQuery()`, `cosine()`, `rrf()`, `decodeVector()`, `encodeCursor()` / `decodeCursor()`) shared by the
+  host's `hermes.atomicQuery` and the CLI's `code_search` MCP tool so both rank with the same FTS5 + cosine
+  + RRF pipeline and the same opaque pagination cursor;
   `@thinkrail/shared/toolHomes` → `toolHomeEnv(home)`, the environment that points every agent tool's
   config home (Claude Code, Codex, Gemini, Copilot, Kimi, Grok) under one sandbox home and clears the
   overrides that would reach outside it — the single list every hermetic host spawner (e2e, workflow
@@ -69,6 +73,14 @@ bundled into `apps/web`. Exposed through explicit subpath exports, not a barrel.
 
 ## Contents
 
+- **/hermesSearch** — the atomic retrieval core. `searchUnified()` opens each active project's
+  `hermes.db`, ranks `l2j_chunk_fts` hits by BM25, blends them with cosine similarity over
+  `l2j_embeddings_cache` through reciprocal rank fusion (`RRF_K = 60`), and falls back to `LIKE` only
+  when FTS is unavailable or the query embedding cannot be produced. The query embedding is cached by
+  model + dimension + query text; `forceLexical` skips the network entirely. `encodeCursor()` /
+  `decodeCursor()` carry `slug|lastRowid|indexedAt` as base64url so batched graph navigation survives a
+  concurrent reindex without duplicating nodes. Never imports a project database path — callers pass
+  open handles, which keeps the engine testable with `:memory:` fixtures.
 - **/shellEnv** — `resolveShellEnv()` (one cached async run per process; `repairShellEnv()` is the
   uncached worker that tests drive with an injected probe, and `loginShellProbe(timeout)` builds the
   default probe with a test-sized deadline): make the host's environment safe for the shells it spawns,

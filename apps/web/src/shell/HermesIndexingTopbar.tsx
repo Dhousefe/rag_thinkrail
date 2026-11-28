@@ -1,4 +1,5 @@
-import { RiDatabase2Line, RiLoader4Line } from "@remixicon/react";
+import { RiCloseLine, RiDatabase2Line, RiLoader4Line } from "@remixicon/react";
+import { Button } from "@thinkrail/ui/button";
 import { useCallback, useEffect, useRef } from "react";
 import { toast, useAppStore } from "../store";
 import { getTransport } from "../transport";
@@ -8,6 +9,7 @@ export function useHermesIndexingSync() {
 	const setHermesIndexingProgress = useAppStore((s) => s.setHermesIndexingProgress);
 	const finishHermesIndexing = useAppStore((s) => s.finishHermesIndexing);
 	const wasIndexingRef = useRef(false);
+	const lastTerminalKeyRef = useRef<string | null>(null);
 
 	const poll = useCallback(async () => {
 		try {
@@ -16,16 +18,21 @@ export function useHermesIndexingSync() {
 
 			setHermesIndexingProgress(progress);
 
-			const justFinished =
-				wasIndexingRef.current &&
-				(!progress.isIndexing || progress.status === "completed" || progress.percentage >= 100);
+			const isTerminal =
+				progress.status === "completed" ||
+				progress.status === "error" ||
+				(!progress.isIndexing && progress.status === "idle");
+			const terminalKey = `${progress.projectSlug ?? ""}:${progress.status ?? "idle"}:${progress.elapsedMs}`;
 
-			if (justFinished && progress.projectSlug && progress.status !== "idle") {
-				finishHermesIndexing(progress.projectSlug);
-				toast.success(
-					`Projeto [${progress.projectSlug}] indexado com sucesso no Hermes RAG (${progress.totalFiles} arquivos).`,
-					"Hermes RAG Indexado",
-				);
+			if (isTerminal && wasIndexingRef.current && terminalKey !== lastTerminalKeyRef.current) {
+				lastTerminalKeyRef.current = terminalKey;
+				if (progress.status === "completed" && progress.projectSlug) {
+					finishHermesIndexing(progress.projectSlug);
+					toast.success(
+						`Projeto [${progress.projectSlug}] indexado com sucesso no Hermes RAG (${progress.totalFiles} arquivos).`,
+						"Hermes RAG Indexado",
+					);
+				}
 			}
 
 			wasIndexingRef.current = Boolean(progress.isIndexing);
@@ -61,6 +68,7 @@ export function HermesIndexingTopbarIndicator() {
 		status,
 	} = indexingProgress;
 	const isScanning = status === "scanning" || totalFiles === 0;
+	const isStopped = status === "stopped";
 
 	return (
 		<div
@@ -79,7 +87,7 @@ export function HermesIndexingTopbarIndicator() {
 				{projectSlug ?? "projeto"}
 			</span>
 
-			{isScanning ? (
+			{isStopped ? <span className="text-text-muted">Parado</span> : isScanning ? (
 				<span className="animate-pulse text-text-muted">Varrendo arquivos...</span>
 			) : (
 				<div className="flex items-center gap-6">
@@ -94,6 +102,16 @@ export function HermesIndexingTopbarIndicator() {
 					</span>
 				</div>
 			)}
+			{indexingProgress.isIndexing ? (
+				<Button
+					size="s"
+					variant="ghost"
+					onClick={() => void getTransport().request("hermes.stopIndexing", {})}
+					tooltip="Parar indexação Hermes"
+				>
+					<RiCloseLine className="size-12" />
+				</Button>
+			) : null}
 		</div>
 	);
 }

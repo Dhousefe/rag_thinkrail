@@ -106,6 +106,7 @@ What ThinkRail does, at product level; the linked spec owns the detail.
   read-only Specs tool renders it as a tree ([[module-spec-graph]], [[submodule-server-spec]]).
 - **Workflows** — bundled workflow skills for project setup, design brainstorming, and shipping a PR
   ([[module-thinkrail-workflow]]).
+- **Hermes and local code embeddings** — Hermes RAG runs with a user-scoped local runtime and the fixed Jina code-embedding model when installed; installation is on demand from signed releases, and ThinkRail continues in degraded mode when local RAG is unavailable ([[submodule-server-embeddings]]).
 - **Providers** — in-app sign-in and API keys through pi's auth, JetBrains AI through the user's
   `central` CLI, and the user's own OpenAI-compatible servers (a company gateway or a local model server)
   added from Settings into pi's `models.json` ([[submodule-server-auth]], [[central-integration]],

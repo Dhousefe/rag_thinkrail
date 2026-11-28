@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
 	Ack,
 	HermesActiveProjectStatus,
@@ -116,7 +117,9 @@ export function ensureHermesEnvironment(): {
 
 	// Se germes.exe não estiver no bin/ do Hermes, tenta copiar dos locais de distribuição
 	const targetGermesExe = join(binDir, "germes.exe");
+	const targetGermesJar = join(binDir, "germes.jar");
 	const candidate = resolveGermesExecutable();
+	const candidateJar = resolveGermesJar();
 	if (candidate && existsSync(candidate)) {
 		const candidateDir = dirname(candidate);
 		if (!existsSync(targetGermesExe) && resolve(candidate) !== resolve(targetGermesExe)) {
@@ -141,18 +144,31 @@ export function ensureHermesEnvironment(): {
 		}
 	}
 
+	if (candidateJar && existsSync(candidateJar) && !existsSync(targetGermesJar)) {
+		try {
+			copyFileSync(candidateJar, targetGermesJar);
+			log.info(`germes.jar copiado com sucesso para: ${targetGermesJar}`);
+		} catch (err) {
+			log.warn(`Não foi possível copiar germes.jar para ${targetGermesJar}: ${err}`);
+		}
+	}
+
 	return { hermesHome, projectsDir, binDir };
 }
 
 export function resolveGermesExecutable(): string | null {
 	const userProfile = homedir();
 	const candidates = [
-		join(dirname(process.execPath), "germes.exe"),
-		join(process.cwd(), "apps", "cli", "dist", "germes.exe"),
-		join(process.cwd(), "dist", "germes.exe"),
-		join(process.cwd(), "germes.exe"),
-		"D:/Projet_Thinkrail/source/thinkrail/apps/cli/dist/germes.exe",
-		"D:/Projeto_Germes/hermes-3.0/dist/germes.exe",
+		...(process.platform === "win32"
+			? [
+					join(dirname(process.execPath), "germes.exe"),
+					join(process.cwd(), "apps", "cli", "dist", "germes.exe"),
+					join(process.cwd(), "dist", "germes.exe"),
+					join(process.cwd(), "germes.exe"),
+					"D:/Projet_Thinkrail/source/thinkrail/apps/cli/dist/germes.exe",
+					"D:/Projeto_Germes/hermes-3.0/dist/germes.exe",
+				]
+				: []),
 		join(userProfile, ".hermes", "bin", "germes.exe"),
 		...(process.env.APPDATA ? [join(process.env.APPDATA, "hermes", "bin", "germes.exe")] : []),
 		...(process.env.LOCALAPPDATA
@@ -165,6 +181,27 @@ export function resolveGermesExecutable(): string | null {
 			if (existsSync(candidate)) {
 				return resolve(candidate);
 			}
+		} catch {}
+	}
+	return null;
+}
+
+export function resolveGermesJar(): string | null {
+	const userHome = homedir();
+	const candidates = [
+		join(process.cwd(), "apps", "cli", "dist", "germes.jar"),
+		join(process.cwd(), "dist", "germes.jar"),
+		join(dirname(process.execPath), "germes.jar"),
+		join(userHome, ".hermes", "bin", "germes.jar"),
+		...(process.env.APPDATA ? [join(process.env.APPDATA, "hermes", "bin", "germes.jar")] : []),
+		...(process.env.LOCALAPPDATA
+			? [join(process.env.LOCALAPPDATA, "hermes", "bin", "germes.jar")]
+			: []),
+	];
+
+	for (const candidate of candidates) {
+		try {
+			if (existsSync(candidate)) return resolve(candidate);
 		} catch {}
 	}
 	return null;
@@ -193,6 +230,11 @@ export function resolveReindexScript(): string | null {
 		"D:/Projet_Thinkrail/source/thinkrail/scripts/rag-reindex.ts",
 		join(dirname(process.execPath), "..", "..", "scripts", "rag-reindex.ts"),
 		join(dirname(process.execPath), "scripts", "rag-reindex.ts"),
+		fileURLToPath(new URL("../../../scripts/rag-reindex.ts", import.meta.url)),
+		fileURLToPath(new URL("../../../../scripts/rag-reindex.ts", import.meta.url)),
+		fileURLToPath(new URL("./scripts/rag-reindex.js", import.meta.url)),
+		join(process.cwd(), "runtime", "scripts", "rag-reindex.js"),
+		join(dirname(process.execPath), "..", "runtime", "scripts", "rag-reindex.js"),
 	];
 
 	for (const candidate of candidates) {
@@ -218,6 +260,7 @@ let activeIndexingProgress: HermesIndexingProgress = {
 };
 
 let activeIndexingChildProcess: import("node:child_process").ChildProcess | null = null;
+let activeIndexingStopRequested = false;
 
 function killProcessTree(proc: import("node:child_process").ChildProcess | null): void {
 	if (!proc || !proc.pid) return;
@@ -231,6 +274,22 @@ function killProcessTree(proc: import("node:child_process").ChildProcess | null)
 	} catch {
 		// Processo já finalizado
 	}
+}
+
+export function stopHermesIndexing(): HermesIndexingProgress {
+	activeIndexingStopRequested = true;
+	if (activeIndexingChildProcess) {
+		killProcessTree(activeIndexingChildProcess);
+		activeIndexingChildProcess = null;
+	}
+	activeIndexingProgress = {
+		...activeIndexingProgress,
+		isIndexing: false,
+		status: "stopped",
+		currentFile: undefined,
+		error: "Indexação interrompida pelo usuário.",
+	};
+	return activeIndexingProgress;
 }
 
 export function getHermesIndexingProgress(): HermesIndexingProgress {
@@ -352,15 +411,19 @@ export function listHermesProjects(): HermesListProjectsResult {
 export function canonicalizeProjectPath(rawPath: string): string {
 	if (!rawPath || typeof rawPath !== "string") return "";
 	let resolved = rawPath.trim();
+	if (/^[a-zA-Z]:[\\/]/.test(resolved)) {
+		const drive = resolved[0]?.toLowerCase() ?? "";
+		return `${drive}:${resolved.slice(2).replace(/\\/g, "/").replace(/\/+$/, "")}`;
+	}
 	try {
 		if (existsSync(resolved)) {
 			resolved = realpathSync(resolved);
 		}
 	} catch {}
 	resolved = resolve(resolved).replace(/\\/g, "/");
-	if (/^[a-zA-Z]:\//.test(resolved)) {
-		resolved = (resolved[0]?.toLowerCase() ?? "") + resolved.slice(1);
-	}
+	resolved = resolved.replace(/(^|\/)([a-zA-Z]):\//g, (_match, prefix: string, drive: string) =>
+		`${prefix}${drive.toLowerCase()}:/`,
+	);
 	if (resolved.length > 3 && resolved.endsWith("/")) {
 		resolved = resolved.slice(0, -1);
 	}
@@ -574,6 +637,7 @@ export async function reindexHermesProject(
 	log.info(`Iniciando reindexação Hermes para [${input.slug}] no caminho: ${targetPath}`);
 
 	// Inicializa o progresso no singleton do host
+	activeIndexingStopRequested = false;
 	activeIndexingProgress = {
 		isIndexing: true,
 		projectSlug: input.slug,
@@ -666,7 +730,18 @@ export async function reindexHermesProject(
 			proc.on("close", (code) => {
 				activeIndexingChildProcess = null;
 				const totalElapsed = Date.now() - startTime;
-				if (code === 0) {
+	if (activeIndexingStopRequested) {
+		activeIndexingStopRequested = false;
+		activeIndexingProgress = {
+			...activeIndexingProgress,
+			isIndexing: false,
+			status: "stopped",
+			currentFile: undefined,
+			error: "Indexação interrompida pelo usuário.",
+		};
+		return;
+	}
+	if (code === 0) {
 					log.info(`Reindexação Hermes para [${input.slug}] concluída em ${totalElapsed}ms`);
 					activeIndexingProgress = {
 						...activeIndexingProgress,
@@ -726,6 +801,16 @@ export async function reindexHermesProject(
 				error: String(err),
 			};
 		}
+	} else {
+		const message = "Script de reindexação Hermes não encontrado no runtime atual.";
+		log.error(`${message} Projeto: ${input.slug}`);
+		activeIndexingProgress = {
+			...activeIndexingProgress,
+			isIndexing: false,
+			status: "error",
+			error: message,
+		};
+		throw new Error(message);
 	}
 
 	return {
@@ -996,15 +1081,18 @@ export async function testHermesConnection(
 
 	const mcpStart = Date.now();
 	try {
+		const germesJar = resolveGermesJar();
 		const germesPath = resolveGermesExecutable();
 		const runnerPath = resolveRunnerScript();
 
-		if (!germesPath && !runnerPath) {
-			mcpStatusText = "Binário germes.exe não encontrado em apps/cli/dist";
+		if (!germesJar && !germesPath && !runnerPath) {
+			mcpStatusText = "Runtime Hermes MCP não encontrado em apps/cli/dist ou ~/.hermes/bin";
 		} else {
 			const probeResult = await new Promise<{ ok: boolean; toolsCount?: number; error?: string }>(
 				(resolvePromise) => {
 					const userHome = process.env.USERPROFILE || "";
+					const javaExe = process.platform === "win32" ? "java.exe" : "java";
+					const hasJava = process.platform !== "win32" || Boolean(process.env.JAVA_HOME);
 					const bunCandidate = join(
 						userHome,
 						"AppData",
@@ -1015,13 +1103,20 @@ export async function testHermesConnection(
 						"bin",
 						"bun.exe",
 					);
-					const hasBun = existsSync(bunCandidate) || existsSync("bun");
+					const hasBun = existsSync(bunCandidate) || process.platform !== "win32";
 					const bunExe = existsSync(bunCandidate) ? bunCandidate : "bun";
 
 					let cmd: string;
 					let args: string[];
 
-					if (runnerPath && hasBun) {
+					const preferJar = process.env.HERMES_MCP_RUNTIME === "jar";
+					if (!preferJar && runnerPath && hasBun) {
+						cmd = bunExe;
+						args = ["run", runnerPath];
+					} else if (germesJar && hasJava) {
+						cmd = javaExe;
+						args = ["-jar", germesJar, "mcp"];
+					} else if (runnerPath && hasBun) {
 						cmd = bunExe;
 						args = ["run", runnerPath];
 					} else if (germesPath) {
@@ -2436,6 +2531,256 @@ export async function searchHermesGraphNodes(
  * mais recentes que a data de indexação do banco SQLite (hermes.db) ou hash/mtime.
  */
 
+const { decodeCursor, encodeCursor, makeQueryId, searchUnified } = await import("@thinkrail/shared/hermesSearch");
+
+export async function getHermesAtomicQuery(
+	params: import("@thinkrail/contracts").HermesAtomicQueryInput,
+): Promise<import("@thinkrail/contracts").HermesAtomicQueryResult> {
+	const queryId = params.queryId || makeQueryId();
+	const warnings: string[] = [];
+	const empty: import("@thinkrail/contracts").HermesAtomicQueryResult = {
+		queryId,
+		nodes: [],
+		edges: [],
+		chunks: [],
+		stats: null,
+		warnings,
+		source: "lexical",
+		totalMatches: 0,
+		projectSlug: params.projectSlug ?? null,
+	};
+
+	const cursor = decodeCursor(params.cursor);
+	const active = getActiveHermesProjects().activeSlugs;
+	const slugs = params.projectSlug
+		? [params.projectSlug]
+		: cursor?.projectSlug
+			? [cursor.projectSlug]
+			: active.length > 0
+				? active
+				: [];
+	if (slugs.length === 0) return empty;
+
+	const limit = Math.max(1, Math.min(4000, params.limit ?? 350));
+	const hermesHome = resolveHermesHome();
+	const query = params.query?.trim() || params.path || params.nodeId || "";
+	const graphScan = params.intent === "graph" && !query;
+	const needSearch = !graphScan && params.intent !== "node" && params.intent !== "stats" && Boolean(query);
+
+	try {
+		const { Database } = await import("bun:sqlite");
+		const dbs: Array<{ db: import("bun:sqlite").Database; projectSlug: string }> = [];
+		for (const slug of slugs) {
+			const dbPath = join(hermesHome, "projects", slug, "hermes.db");
+			if (!existsSync(dbPath)) continue;
+			try {
+				dbs.push({ db: new Database(dbPath, { readonly: true }), projectSlug: slug });
+			} catch (err) {
+				warnings.push(`db-open-failed:${slug}`);
+				log.warn(`getHermesAtomicQuery.dbOpen for [${slug}]: ${err}`);
+			}
+		}
+		if (dbs.length === 0) return empty;
+
+		let outcome: Awaited<ReturnType<typeof searchUnified>> | null = null;
+		if (needSearch) {
+			outcome = await searchUnified(dbs, {
+				query,
+				limit,
+				forceLexical: params.forceLexical === true,
+			});
+			if (outcome.source === "lexical") warnings.push("lexical-fallback");
+		}
+
+		const nodes: import("@thinkrail/contracts").HermesVectorNode[] = [];
+		const chunks: import("@thinkrail/contracts").HermesChunkItem[] = [];
+		type AtomicRow = {
+			rowid: number;
+			id: string;
+			path: string;
+			qualified_name?: string;
+			signature?: string;
+			chunk_kind?: string;
+			token_estimate?: number;
+			content: string;
+			start_line?: number;
+			end_line?: number;
+			projectSlug: string;
+		};
+		const selected: AtomicRow[] = outcome?.rows ?? [];
+
+		if (graphScan) {
+			const after = cursor?.lastRowid ?? 0;
+			for (const { db, projectSlug } of dbs) {
+				try {
+					const rows = db
+						.query(
+							`SELECT rowid, id, path, qualified_name, signature, chunk_kind,
+							        token_estimate, substr(content, 1, 240) as content, start_line, end_line
+							 FROM l2j_chunks
+							 WHERE rowid > ?
+							 ORDER BY rowid ASC
+							 LIMIT ?;`,
+						)
+						.all(after, limit) as Array<Omit<AtomicRow, "projectSlug">>;
+					selected.push(...rows.map((row) => ({ ...row, projectSlug })));
+					if (selected.length >= limit) break;
+				} catch (err) {
+					warnings.push(`graph-scan-failed:${projectSlug}`);
+					log.warn(`getHermesAtomicQuery.graphScan for [${projectSlug}]: ${err}`);
+				}
+			}
+		}
+
+		if (params.intent === "node") {
+			for (const { db, projectSlug } of dbs) {
+				const targetPath = (params.path || "").replace(/\\/g, "/");
+				const targetId = params.nodeId || "";
+				if (!targetPath && !targetId) break;
+				try {
+					const row = db
+						.query(
+							`SELECT rowid, id, path, qualified_name, signature, chunk_kind, token_estimate, content, start_line, end_line
+							 FROM l2j_chunks WHERE id = ? OR path = ? OR path LIKE ?
+							 ORDER BY length(path) ASC LIMIT 1;`,
+						)
+						.get(targetId, targetPath, `%${targetPath}`) as
+						| {
+								rowid: number;
+								id: string;
+								path: string;
+								qualified_name?: string;
+								signature?: string;
+								chunk_kind?: string;
+								token_estimate?: number;
+								content: string;
+								start_line?: number;
+								end_line?: number;
+						  }
+						| undefined;
+					if (!row) continue;
+					const rows = db
+						.query(
+							`SELECT rowid, id, path, qualified_name, signature, chunk_kind, token_estimate, content, start_line, end_line
+							 FROM l2j_chunks WHERE path = ? ORDER BY COALESCE(start_line, 0) ASC, rowid ASC LIMIT ?;`,
+						)
+						.all(row.path, limit) as Array<{
+							rowid: number;
+							id: string;
+							path: string;
+							qualified_name?: string;
+							signature?: string;
+							chunk_kind?: string;
+							token_estimate?: number;
+							content: string;
+							start_line?: number;
+							end_line?: number;
+						}>;
+					for (const chunk of rows) {
+						chunks.push({
+							id: chunk.id,
+							path: chunk.path,
+							relPath: chunk.path.split("/").slice(-2).join("/"),
+							chunkKind: chunk.chunk_kind || "code",
+							qualifiedName: chunk.qualified_name,
+							signature: chunk.signature,
+							content: chunk.content,
+							startLine: chunk.start_line,
+							endLine: chunk.end_line,
+							tokenEstimate: chunk.token_estimate || 0,
+							projectSlug,
+						});
+					}
+					nodes.push({
+						id: row.id,
+						path: row.path,
+						relPath: row.path.split("/").slice(-2).join("/"),
+						qualifiedName: row.qualified_name || row.path,
+						chunkKind: row.chunk_kind || "code",
+						module: moduleFromPath(row.path),
+						position: [0, 0.05, 0],
+						tokenEstimate: row.token_estimate || 0,
+						contentSnippet: (row.content || "").slice(0, 160).trim(),
+						projectSlug,
+					});
+					break;
+				} catch (err) {
+					warnings.push(`node-read-failed:${projectSlug}`);
+					log.warn(`getHermesAtomicQuery.nodeRead for [${projectSlug}]: ${err}`);
+				}
+			}
+		} else {
+			for (let index = 0; index < selected.length; index++) {
+				const row = selected[index]!;
+				const angle = (index / Math.max(1, selected.length)) * Math.PI * 2;
+				const radius = 0.8 + (index % 3) * 0.35;
+				nodes.push({
+					id: row.id,
+					path: row.path,
+					relPath: row.path.replace(/\\/g, "/").split("/").slice(-2).join("/"),
+					qualifiedName: row.qualified_name || row.path,
+					chunkKind: row.chunk_kind || "code",
+					module: moduleFromPath(row.path),
+					position: [Math.cos(angle) * radius, 0.05, Math.sin(angle) * radius],
+					tokenEstimate: row.token_estimate || 0,
+					contentSnippet: (row.content || "").slice(0, 160).trim(),
+					projectSlug: row.projectSlug,
+				});
+				chunks.push({
+					id: row.id,
+					path: row.path,
+					relPath: row.path.replace(/\\/g, "/").split("/").slice(-2).join("/"),
+					chunkKind: row.chunk_kind || "code",
+					qualifiedName: row.qualified_name,
+					signature: row.signature,
+					content: (row.content || "").slice(0, 400),
+					startLine: row.start_line,
+					endLine: row.end_line,
+					tokenEstimate: row.token_estimate || 0,
+					projectSlug: row.projectSlug,
+				});
+			}
+		}
+
+		for (const { db } of dbs) db.close();
+
+		const lastRowid = selected.at(-1)?.rowid ?? 0;
+		const hasMore = graphScan && selected.length >= limit;
+		return {
+			queryId,
+			cursor:
+				graphScan && hasMore
+					? encodeCursor({ projectSlug: slugs[0]!, lastRowid, indexedAt: Date.now() })
+					: undefined,
+			nodes,
+			edges: [],
+			chunks,
+			stats:
+				params.intent === "stats" || graphScan
+					? await getHermesClassStats({ projectSlug: slugs[0] })
+					: null,
+			warnings,
+			source: graphScan ? "partial" : (outcome?.source ?? "lexical"),
+			totalMatches: nodes.length + chunks.length,
+			projectSlug: slugs[0] ?? null,
+		};
+	} catch (err) {
+		warnings.push(`query-failed:${String(err)}`);
+		log.warn(`getHermesAtomicQuery.failed: ${err}`);
+		return { ...empty, warnings };
+	}
+}
+
+function moduleFromPath(path: string): string {
+	const normalized = path.replace(/\\/g, "/");
+	if (normalized.includes("/apps/web")) return "apps/web";
+	if (normalized.includes("/packages/server")) return "packages/server";
+	if (normalized.includes("/packages/contracts")) return "contracts";
+	if (normalized.includes("/packages/ui")) return "packages/ui";
+	if (normalized.includes("/scripts")) return "scripts";
+	return "core";
+}
+
 /**
  * Retorna todos os chunks registrados no Hermes RAG para uma classe, arquivo ou nó especificado.
  */
@@ -2673,12 +3018,21 @@ export async function checkHermesProjectsFreshness(_input?: {
 			}
 		}
 
-		// Comando sugerido de reindexação
-		let suggestedCommand = `bun scripts/rag-reindex.bat`;
+		// Comando sugerido de reindexação, adaptado ao shell/plataforma em uso.
+		let suggestedCommand =
+			process.platform === "win32"
+				? `bun scripts/rag-reindex.bat`
+				: `bun scripts/rag-reindex.ts --project ${slug} --workspace ${workspacePath || "<workspace>"}`;
 		if (slug === "cindy") {
-			suggestedCommand = `scripts\\rag-cindy-reindex.bat`;
+			suggestedCommand =
+				process.platform === "win32"
+					? `scripts\\rag-cindy-reindex.bat`
+					: `bun scripts/rag-reindex.ts --project ${slug} --workspace ${workspacePath || "<workspace>"}`;
 		} else if (slug.includes("hermes")) {
-			suggestedCommand = `cd D:\\Projeto_Germes\\hermes-3.0 && indexar.bat`;
+			suggestedCommand =
+				process.platform === "win32"
+					? `cd D:\\Projeto_Germes\\hermes-3.0 && indexar.bat`
+					: `bun scripts/rag-reindex.ts --project ${slug} --workspace ${workspacePath || "<workspace>"}`;
 		}
 
 		results.push({

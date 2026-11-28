@@ -139,8 +139,7 @@ export class JinaServerManager {
 					if (
 						this.consecutiveHealthFailures >= this.maxConsecutiveFailures &&
 						this.autoStartEnabled &&
-						!this.isStarting &&
-						this.status !== "stopped"
+						!this.isStarting
 					) {
 						this.logs.push(
 							`[AUTO-HEAL] Detectadas ${this.consecutiveHealthFailures} falhas consecutivas de heartbeat. Recuperando servidor Jina...`,
@@ -198,7 +197,10 @@ export class JinaServerManager {
 		workingDir: string;
 	} | null {
 		const envDir =
-			process.env.HERMES_HOME || process.env.HERMES_PATH || process.env.JINA_EMBEDDINGS_DIR;
+			process.env.JINA_DIST_DIR ||
+			process.env.HERMES_HOME ||
+			process.env.HERMES_PATH ||
+			process.env.JINA_EMBEDDINGS_DIR;
 		const home = homedir();
 		const cwd = process.cwd();
 
@@ -221,11 +223,10 @@ export class JinaServerManager {
 			resolve(cwd, "hermes-3.0"),
 			resolve(cwd, "apps", "cli", "dist"),
 			resolve(cwd, "dist"),
-			resolve(cwd, "..", "hermes"),
-			resolve(cwd, "..", "hermes-3.0"),
 			resolve(home, ".hermes"),
 			resolve(home, ".hermes", "hermes-3.0"),
-			// Fallbacks de desenvolvimento local caso ainda existam
+			// Local distribution directory used by the ThinkRail development install.
+			"/home/dhousefe/Projetos/rag_thinkrail/apps/cli/dist",
 			"D:\\Projeto_Germes\\hermes-3.0",
 			"D:/Projeto_Germes/hermes-3.0",
 		);
@@ -331,6 +332,7 @@ export class JinaServerManager {
 				...process.env,
 				PYTHONUNBUFFERED: "1",
 				EMBEDDINGS_PORT: String(this.port),
+				JINA_GPU_VENDOR: process.env.JINA_GPU_VENDOR || "auto",
 			};
 
 			// Spawna o interpretador Python diretamente sem criar janelas visíveis nem invocar .bat

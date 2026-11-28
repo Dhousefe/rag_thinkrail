@@ -1,12 +1,113 @@
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, extname, join, resolve, relative } from "node:path";
+import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Database } from "bun:sqlite";
+import ts from "typescript";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(__dirname, "..");
 const home = process.env.USERPROFILE || process.env.HOME || "";
+
+const EMBEDDINGS_URL = process.env.EMBEDDINGS_URL || "http://127.0.0.1:9085/api/embeddings";
+const EMBEDDING_MODEL = "jina-embeddings-v2-base-code";
+const EMBEDDING_DIM = 768;
+const EMBEDDING_BATCH = Math.max(1, Number(process.env.HERMES_EMBEDDING_BATCH || "256"));
+const EMBEDDING_TEXT_CHARS = Math.max(1, Number(process.env.HERMES_EMBEDDING_TEXT_CHARS || "512"));
+let SKIP_EMBEDDINGS = process.env.HERMES_SKIP_EMBEDDINGS === "1";
+
+async function embedTexts(texts: string[]): Promise<number[][]> {
+	try {
+		const res = await fetch(EMBEDDINGS_URL, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ texts }),
+			signal: AbortSignal.timeout(180_000),
+		});
+		if (!res.ok) {
+			throw new Error(`HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
+		}
+		const data = (await res.json()) as { embeddings?: number[][] };
+		const vectors = data.embeddings;
+		if (!Array.isArray(vectors) || vectors.length !== texts.length) {
+			throw new Error(`esperava ${texts.length} vetores, recebeu ${vectors?.length ?? 0}`);
+		}
+		for (const vector of vectors) {
+			if (vector.length !== EMBEDDING_DIM) {
+				throw new Error(
+					`dimensão ${vector.length} != ${EMBEDDING_DIM} (${EMBEDDING_MODEL}); reindexe com o contrato atual`,
+				);
+			}
+		}
+		return vectors;
+	} catch (err) {
+		throw new Error(`Jina embeddings indisponível em ${EMBEDDINGS_URL}: ${String(err)}`);
+	}
+}
+
+function resolveProjectSlug(explicit?: string): string {
+	if (explicit?.trim()) return explicit.trim();
+	if (process.env.HERMES_PROJECT?.trim()) return process.env.HERMES_PROJECT.trim();
+
+	const activeFile = join(home, ".hermes", "active_projects.json");
+	try {
+		const active = JSON.parse(readFileSync(activeFile, "utf8")) as { activeSlugs?: unknown };
+		const firstActive = Array.isArray(active.activeSlugs)
+			? active.activeSlugs.find(
+					(slug): slug is string => typeof slug === "string" && slug.trim().length > 0,
+				)
+			: undefined;
+		if (firstActive) return firstActive.trim();
+	} catch {}
+
+	return "project-thinkrail";
+}
+
+export interface ExtractedSymbol {
+	id: string;
+	kind: string;
+	qualifiedName: string;
+	signature: string;
+	startLine: number;
+	endLine: number;
+}
+
+function extractSymbols(filePath: string, content: string, fileId: string): ExtractedSymbol[] {
+	const ext = extname(filePath).toLowerCase();
+	if (![".ts", ".tsx", ".js", ".jsx"].includes(ext)) return [];
+	const source = ts.createSourceFile(filePath, content, ts.ScriptTarget.Latest, true);
+	const symbols: ExtractedSymbol[] = [];
+	const visit = (node: ts.Node, parentName = "") => {
+		let name: string | undefined;
+		let kind = "";
+		if (
+			ts.isClassDeclaration(node) ||
+			ts.isInterfaceDeclaration(node) ||
+			ts.isEnumDeclaration(node) ||
+			ts.isFunctionDeclaration(node)
+		) {
+			name = node.name?.getText(source);
+			kind = ts.SyntaxKind[node.kind].replace("Declaration", "").toLowerCase();
+		}
+		if (name && kind) {
+			const qualifiedName = parentName ? `${parentName}.${name}` : name;
+			const start = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+			const end = source.getLineAndCharacterOfPosition(node.end).line + 1;
+			symbols.push({
+				id: sha256(`${fileId}|${qualifiedName}|${start}`),
+				kind,
+				qualifiedName,
+				signature: node.getText(source).split("\\n", 1)[0] ?? name,
+				startLine: start,
+				endLine: end,
+			});
+			parentName = qualifiedName;
+		}
+		ts.forEachChild(node, (child) => visit(child, parentName));
+	};
+	visit(source);
+	return symbols;
+}
 
 const SUPPORTED_EXTS = new Set([
 	".ts",
@@ -30,21 +131,30 @@ const SUPPORTED_EXTS = new Set([
 const IGNORED_DIRS = new Set([
 	"node_modules",
 	".git",
-	"dist",
+	".hutch",
+	".astro",
 	".turbo",
 	".next",
-	"build",
+	".nuxt",
+	".svelte-kit",
+	".vite",
+	".parcel-cache",
 	".cache",
 	".gradle",
 	".idea",
 	".vscode",
+	"dist",
+	"build",
+	"coverage",
+	"out",
+	"target",
 ]);
 
 function sha256(content: Buffer | string): string {
 	return createHash("sha256").update(content).digest("hex");
 }
 
-function collectFiles(dir: string, fileList: string[] = []): string[] {
+export function collectFiles(dir: string, fileList: string[] = []): string[] {
 	if (!existsSync(dir)) return fileList;
 	const entries = readdirSync(dir, { withFileTypes: true });
 	for (const entry of entries) {
@@ -70,12 +180,14 @@ export interface ReindexOptions {
 }
 
 export async function runIncrementalReindex(options: ReindexOptions = {}) {
-	const projectSlug = options.projectSlug || process.env.HERMES_PROJECT || "project-thinkrail";
-	const workspaceRoot = options.workspaceRoot || process.env.HERMES_WORKSPACE_ROOT || DEFAULT_REPO_ROOT;
+	const projectSlug = resolveProjectSlug(options.projectSlug);
+	const workspaceRoot =
+		options.workspaceRoot || process.env.HERMES_WORKSPACE_ROOT || DEFAULT_REPO_ROOT;
 	const dbPath = options.dbPath || join(home, ".hermes", "projects", projectSlug, "hermes.db");
-	const targetPaths = options.targetPaths && options.targetPaths.length > 0
-		? options.targetPaths
-		: ["scripts", "apps", "packages", "src"];
+	const targetPaths =
+		options.targetPaths && options.targetPaths.length > 0
+			? options.targetPaths
+			: ["scripts", "apps", "packages", "src"];
 
 	console.log("============================================================");
 	console.log(" [RAG] Reindexação Incremental Inteligente (Hermes RAG)");
@@ -161,6 +273,40 @@ export async function runIncrementalReindex(options: ReindexOptions = {}) {
 			tokenize = 'porter unicode61'
 		);
 	`);
+	db.run(`
+		CREATE TABLE IF NOT EXISTS l2j_embeddings_cache (
+			rowid INTEGER PRIMARY KEY,
+			cache_key TEXT,
+			model TEXT,
+			dim INTEGER,
+			vector_blob BLOB,
+			created_at INTEGER
+		);
+	`);
+	try {
+		db.run(
+			`CREATE UNIQUE INDEX IF NOT EXISTS l2j_embeddings_cache_key ON l2j_embeddings_cache(cache_key);`,
+		);
+	} catch {
+		console.warn(
+			" [AVISO] Não foi possível criar índice único em l2j_embeddings_cache.cache_key; usando substituição por chave.",
+		);
+	}
+
+	const incompatibleCache = db
+		.query(
+			"SELECT DISTINCT model, dim FROM l2j_embeddings_cache WHERE cache_key IS NOT NULL LIMIT 5;",
+		)
+		.all() as Array<{ model: string; dim: number }>;
+	const staleContract = incompatibleCache.find(
+		(row) => row.model !== EMBEDDING_MODEL || row.dim !== EMBEDDING_DIM,
+	);
+	if (staleContract) {
+		throw new Error(
+			`Contrato de embedding incompatível no cache (${staleContract.model}/${staleContract.dim}). ` +
+				`Esperado ${EMBEDDING_MODEL}/${EMBEDDING_DIM}. Recrie o índice antes de reindexar.`,
+		);
+	}
 
 	const deleteFtsStmt = db.prepare("DELETE FROM l2j_chunk_fts WHERE file_id = ?;");
 	const deleteChunksStmt = db.prepare("DELETE FROM l2j_chunks WHERE file_id = ?;");
@@ -182,6 +328,18 @@ export async function runIncrementalReindex(options: ReindexOptions = {}) {
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?);
 	`);
 
+	const insertSymbolStmt = db.prepare(`
+		INSERT OR REPLACE INTO l2j_symbols(id, file_id, project_name, path, symbol_kind, package_name, qualified_name, simple_name, signature, start_line, end_line, token_estimate, ast_fingerprint, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+	`);
+
+	const oldChunkIdsStmt = db.query("SELECT id FROM l2j_chunks WHERE file_id = ?;");
+	const deleteEmbeddingStmt = db.prepare("DELETE FROM l2j_embeddings_cache WHERE cache_key = ?;");
+	const insertEmbeddingStmt = db.prepare(`
+		INSERT OR REPLACE INTO l2j_embeddings_cache(cache_key, model, dim, vector_blob, created_at)
+		VALUES (?, ?, ?, ?, ?);
+	`);
+
 	// Pré-carrega todos os arquivos indexados do projeto em memória para eliminar I/O concorrente de leitura
 	const existingFilesQuery = db.query(
 		"SELECT id, path, sha256, mtime_ms FROM l2j_files WHERE project_name = ?;",
@@ -196,7 +354,6 @@ export async function runIncrementalReindex(options: ReindexOptions = {}) {
 	for (const row of existingRows) {
 		existingFilesMap.set(row.path, row);
 	}
-
 	// Coleta todos os arquivos de todos os alvos primeiro para saber a contagem total exata
 	const allFiles: string[] = [];
 	for (const target of targetPaths) {
@@ -225,6 +382,35 @@ export async function runIncrementalReindex(options: ReindexOptions = {}) {
 	let chunksTotal = 0;
 	let processed = 0;
 	let lastProgressEmitTime = 0;
+	let embeddedTotal = 0;
+	let embeddingBatches = 0;
+	const pendingEmbeddings: Array<{ key: string; text: string }> = [];
+
+	const storeEmbeddings = (entries: Array<{ key: string; vector: number[] }>) => {
+		const now = Date.now();
+		for (const entry of entries) {
+			const f32 = new Float32Array(entry.vector);
+			insertEmbeddingStmt.run(entry.key, EMBEDDING_MODEL, f32.length, Buffer.from(f32.buffer), now);
+		}
+		embeddedTotal += entries.length;
+	};
+
+	const flushEmbeddings = async () => {
+		if (SKIP_EMBEDDINGS || pendingEmbeddings.length === 0) return;
+		const batch = pendingEmbeddings.splice(0, EMBEDDING_BATCH);
+		const vectors = await embedTexts(batch.map((entry) => entry.text));
+		storeEmbeddings(
+			batch.map((entry, index) => {
+				const vector = vectors[index];
+				if (!vector) throw new Error(`vetor Jina ausente no índice ${index}`);
+				return { key: entry.key, vector };
+			}),
+		);
+		embeddingBatches++;
+		console.log(
+			` [embedding] lote ${embeddingBatches}: ${batch.length} vetores (total=${embeddedTotal})`,
+		);
+	};
 
 	for (const filePath of uniqueFiles) {
 		processed++;
@@ -256,9 +442,18 @@ export async function runIncrementalReindex(options: ReindexOptions = {}) {
 		console.log(`PROGRESS:${processed}:${totalFiles}:${relPath}`);
 
 		const fileId = existingEntry ? existingEntry.id : sha256(`${projectSlug}|${filePath}`);
+		const fileEmbeddings: Array<{ key: string; text: string }> = [];
 
 		const indexFileTx = db.transaction(() => {
 			if (existingEntry) {
+				const oldChunkIds = (oldChunkIdsStmt.all(existingEntry.id) as Array<{ id: string }>).map(
+					(row) => row.id,
+				);
+				for (const chunkId of oldChunkIds) {
+					try {
+						deleteEmbeddingStmt.run(chunkId);
+					} catch {}
+				}
 				try {
 					deleteFtsStmt.run(existingEntry.id);
 				} catch {}
@@ -272,10 +467,29 @@ export async function runIncrementalReindex(options: ReindexOptions = {}) {
 			}
 
 			const now = Date.now();
+			const textContent = content.toString("utf-8");
 			insertFileStmt.run(fileId, projectSlug, filePath, hash, mtime, now);
 
+			for (const symbol of extractSymbols(filePath, textContent, fileId)) {
+				insertSymbolStmt.run(
+					symbol.id,
+					fileId,
+					projectSlug,
+					filePath,
+					symbol.kind,
+					"",
+					symbol.qualifiedName,
+					symbol.qualifiedName.split(".").pop() || symbol.qualifiedName,
+					symbol.signature,
+					symbol.startLine,
+					symbol.endLine,
+					Math.ceil(symbol.signature.length / 4),
+					sha256(symbol.signature),
+					now,
+				);
+			}
+
 			// Chunking baseado em quebras de bloco de até 60 linhas
-			const textContent = content.toString("utf-8");
 			const lines = textContent.split(/\r?\n/);
 			const chunkSize = 60;
 			let chunkIdx = 0;
@@ -323,6 +537,7 @@ export async function runIncrementalReindex(options: ReindexOptions = {}) {
 					keywords,
 				);
 
+				fileEmbeddings.push({ key: chunkId, text: chunkText.slice(0, EMBEDDING_TEXT_CHARS) });
 				chunkIdx++;
 				chunksTotal++;
 			}
@@ -331,29 +546,70 @@ export async function runIncrementalReindex(options: ReindexOptions = {}) {
 
 		let fileChunks = 0;
 		let attempts = 0;
-		while (attempts < 6) {
+		while (attempts < 9) {
 			try {
+				fileEmbeddings.length = 0;
 				fileChunks = indexFileTx();
 				break;
-			} catch (err: any) {
-				if (err?.code === "SQLITE_BUSY" && attempts < 5) {
+			} catch (err) {
+				const code = err && typeof err === "object" && "code" in err ? String(err.code) : "";
+				const isBusy =
+					code === "SQLITE_BUSY" ||
+					code === "ERR_SQLITE_BUSY" ||
+					/database is locked/i.test(String(err));
+				if (isBusy && attempts < 8) {
 					attempts++;
-					// Exponential backoff suave com jitter para liberar fila concorrente
-					const waitMs = 50 * (2 ** (attempts - 1)) + Math.floor(Math.random() * 40);
+					// Backoff exponencial com jitter para absorver escritores concorrentes
+					const waitMs = 100 * 2 ** (attempts - 1) + Math.floor(Math.random() * 100);
 					Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
 					continue;
 				}
 				throw err;
 			}
 		}
+		pendingEmbeddings.push(...fileEmbeddings);
+		if (pendingEmbeddings.length >= EMBEDDING_BATCH) {
+			await flushEmbeddings();
+		}
 		indexed++;
 		console.log(` [indexed] ${relPath} (chunks=${fileChunks})`);
+	}
+
+	await flushEmbeddings();
+
+	if (!SKIP_EMBEDDINGS) {
+		const missing = db
+			.query(
+				`SELECT c.id, substr(c.content, 1, ?) AS text
+				 FROM l2j_chunks c
+				 WHERE c.project_name = ?
+				   AND NOT EXISTS (SELECT 1 FROM l2j_embeddings_cache e WHERE e.cache_key = c.id)
+				 ORDER BY c.id;`,
+			)
+			.all(EMBEDDING_TEXT_CHARS, projectSlug) as Array<{ id: string; text: string }>;
+		console.log(` [embedding] Backfill: ${missing.length} chunks sem vetor`);
+		for (let i = 0; i < missing.length; i += EMBEDDING_BATCH) {
+			const batch = missing.slice(i, i + EMBEDDING_BATCH);
+			const vectors = await embedTexts(batch.map((entry) => entry.text));
+			storeEmbeddings(
+				batch.map((entry, index) => {
+					const vector = vectors[index];
+					if (!vector) throw new Error(`vetor Jina ausente no índice ${index}`);
+					return { key: entry.id, vector };
+				}),
+			);
+			embeddingBatches++;
+			if (embeddingBatches % 5 === 0 || i + batch.length === missing.length) {
+				console.log(` [embedding] lote ${embeddingBatches}: total=${embeddedTotal}`);
+			}
+		}
 	}
 
 	console.log("\n============================================================");
 	console.log(` [done] Arquivos indexados: ${indexed}`);
 	console.log(`        Arquivos inalterados pulados: ${skipped}`);
 	console.log(`        Novos chunks gerados: ${chunksTotal}`);
+	console.log(`        Embeddings Jina gerados: ${embeddedTotal}`);
 	console.log("============================================================\n");
 
 	try {
@@ -379,6 +635,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 		} else if (arg === "--workspace" && args[i + 1]) {
 			const val = args[++i];
 			if (val) opts.workspaceRoot = val;
+		} else if (arg === "--no-embeddings") {
+			SKIP_EMBEDDINGS = true;
 		} else if (!arg.startsWith("--")) {
 			targets.push(arg);
 		}
@@ -387,5 +645,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 		opts.targetPaths = targets;
 	}
 
-	runIncrementalReindex(opts);
+	runIncrementalReindex(opts).catch((err) => {
+		console.error(`[X] Reindexação falhou: ${String(err)}`);
+		process.exitCode = 1;
+	});
 }
