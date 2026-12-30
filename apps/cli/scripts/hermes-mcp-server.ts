@@ -41,11 +41,15 @@ interface JsonRpcRequest {
 	jsonrpc: "2.0";
 	id: number | string;
 	method: string;
-	params?: any;
+	params?: Record<string, unknown>;
 }
 
-function sendResponse(id: number | string | null, result: any, isError = false) {
-	const payload: any = {
+interface DbRecord {
+	[key: string]: unknown;
+}
+
+function sendResponse(id: number | string | null, result: unknown, isError = false) {
+	const payload: Record<string, unknown> = {
 		jsonrpc: "2.0",
 		id,
 	};
@@ -54,7 +58,7 @@ function sendResponse(id: number | string | null, result: any, isError = false) 
 	} else {
 		payload.result = result;
 	}
-	process.stdout.write(JSON.stringify(payload) + "\n");
+	process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
 
 function getActiveSlugs(): string[] {
@@ -212,19 +216,22 @@ function handleAstSkeletonTree(targetPath: string, project?: string): string {
            ORDER BY f.path, s.start_line
            LIMIT 100`,
 				)
-				.all(`%${cleanPath}%`, `%${cleanPath}%`) as any[];
+				.all(`%${cleanPath}%`, `%${cleanPath}%`) as DbRecord[];
 
 			if (symbols.length > 0) {
 				lines.push(`[${slug}] Estrutura AST para: ${targetPath}`);
 				let currentFile = "";
 				for (const sym of symbols) {
-					if (sym.file_path !== currentFile) {
-						currentFile = sym.file_path;
+					const filePath = (sym.file_path as string | undefined) || "";
+					if (filePath !== currentFile) {
+						currentFile = filePath;
 						lines.push(`\n📄 ${currentFile}:`);
 					}
-					lines.push(`   ${sym.kind} ${sym.qualified_name} (L${sym.start_line}-L${sym.end_line})`);
+					lines.push(
+						`   ${(sym.kind as string | undefined) || ""} ${(sym.qualified_name as string | undefined) || ""} (L${(sym.start_line as number | undefined) ?? "?"}-L${(sym.end_line as number | undefined) ?? "?"})`,
+					);
 					if (sym.signature) {
-						lines.push(`     sig: ${sym.signature}`);
+						lines.push(`     sig: ${(sym.signature as string | undefined) || ""}`);
 					}
 				}
 			}
@@ -263,7 +270,7 @@ function handleAstPredictContext(target: string, project?: string): string {
            WHERE s1.qualified_name LIKE ? OR s2.qualified_name LIKE ?
            LIMIT 30`,
 				)
-				.all(`%${cleanTarget}%`, `%${cleanTarget}%`) as any[];
+				.all(`%${cleanTarget}%`, `%${cleanTarget}%`) as DbRecord[];
 
 			if (deps.length > 0) {
 				lines.push(`[${slug}] Grafo de Dependências para: ${target}`);
@@ -396,20 +403,22 @@ function handleExpandGraphNode(clusterId: string, project?: string): string {
            ORDER BY f.path, s.start_line
            LIMIT 40`,
 				)
-				.all(pattern, pattern) as any[];
+				.all(pattern, pattern) as DbRecord[];
 
 			if (symbols.length > 0) {
 				lines.push(`\n[${slug}] Símbolos e Contratos Principais em ${clusterId}:`);
 				let currentFile = "";
 				for (const sym of symbols) {
-					const relPath = sym.file_path.split("\\").join("/");
+					const relPath = ((sym.file_path as string | undefined) || "").split("\\").join("/");
 					if (relPath !== currentFile) {
 						currentFile = relPath;
 						lines.push(`\n📁 ${currentFile}:`);
 					}
-					lines.push(`  - ${sym.kind} ${sym.qualified_name} (L${sym.start_line}-L${sym.end_line})`);
+					lines.push(
+						`  - ${(sym.kind as string | undefined) || ""} ${(sym.qualified_name as string | undefined) || ""} (L${(sym.start_line as number | undefined) ?? "?"}-L${(sym.end_line as number | undefined) ?? "?"})`,
+					);
 					if (sym.signature) {
-						lines.push(`    sig: ${sym.signature}`);
+						lines.push(`    sig: ${(sym.signature as string | undefined) || ""}`);
 					}
 				}
 			} else {
@@ -456,21 +465,26 @@ async function handleFindSkills(query: string, limit = 10, minStars = 50): Promi
 			signal: AbortSignal.timeout(10000),
 		});
 		if (res.ok) {
-			const data: any = await res.json();
-			const items = Array.isArray(data) ? data : data?.skills || data?.results || [];
+			const data = (await res.json()) as Record<string, unknown>;
+			const items = Array.isArray(data)
+				? data
+				: ((data?.skills || data?.results || []) as unknown[]);
 			for (const item of items) {
-				if (item.isDuplicate === true || item.isDuplicate === "true") continue;
-				const name = item.name || item.slug;
+				const record = item as Record<string, unknown>;
+				if (record.isDuplicate === true || record.isDuplicate === "true") continue;
+				const name = (record.name || record.slug) as string;
 				if (!name) continue;
-				const installs = Number(item.installs) || 0;
+				const installs = Number(record.installs) || 0;
 				results.push({
-					fullName: item.source || name,
-					description: item.description || name,
+					fullName: (record.source || name) as string,
+					description: (record.description || name) as string,
 					stars: Math.floor(installs / 10),
-					url: `https://skills.sh/${item.id || item.slug || ""}`,
+					url: `https://skills.sh/${(record.id || record.slug || "") as string}`,
 					topics: [],
 					source: "skills.sh",
-					installCmd: item.installUrl ? `npx skills add ${item.installUrl}` : "",
+					installCmd: (record.installUrl as string | undefined)
+						? `npx skills add ${record.installUrl}`
+						: "",
 					installs,
 				});
 			}
@@ -495,17 +509,20 @@ async function handleFindSkills(query: string, limit = 10, minStars = 50): Promi
 			},
 		);
 		if (res.ok) {
-			const data: any = await res.json();
-			const items = data.items || [];
+			const data = (await res.json()) as Record<string, unknown>;
+			const items = (data.items as unknown[] | undefined) || [];
 			for (const item of items) {
+				const record = item as Record<string, unknown>;
 				results.push({
-					fullName: item.full_name,
-					description: item.description || "",
-					stars: item.stargazers_count || 0,
-					url: item.html_url,
-					topics: Array.isArray(item.topics) ? item.topics.slice(0, 8) : [],
+					fullName: (record.full_name as string | undefined) || "",
+					description: (record.description as string | undefined) || "",
+					stars: (record.stargazers_count as number | undefined) || 0,
+					url: (record.html_url as string | undefined) || "",
+					topics: Array.isArray(record.topics)
+						? ((record.topics as unknown[]).slice(0, 8) as string[])
+						: [],
 					source: "github",
-					installCmd: `git clone ${item.html_url}`,
+					installCmd: `git clone ${(record.html_url as string | undefined) || ""}`,
 					installs: 0,
 				});
 			}
@@ -755,11 +772,11 @@ function handleInstallSkill(repoUrl: string, skillName?: string): string {
 		);
 
 		return messages.join("\n");
-	} catch (err: any) {
+	} catch (err) {
 		if (existsSync(tmpCloneDir)) {
 			rmSync(tmpCloneDir, { recursive: true, force: true });
 		}
-		return `Falha ao instalar skill: ${err.message}`;
+		return `Falha ao instalar skill: ${err instanceof Error ? err.message : String(err)}`;
 	}
 }
 
@@ -884,7 +901,7 @@ function handleProjectManager(action: string, slug?: string): string {
 }
 
 // Handler para upsert de chunk via MCP
-function handleUpsertChunk(params: any): string {
+function handleUpsertChunk(params: Record<string, unknown>): string {
 	try {
 		const project = (params.project || getActiveSlugs()[0] || "project-thinkrail").toString();
 		const chunkId = (params.chunk_id || params.chunkId || params.id || "").toString();
@@ -951,20 +968,18 @@ function handleUpsertChunk(params: any): string {
 			tokenize = 'porter unicode61'
 		);`);
 
-		const meta = params.metadata || {};
-		const filePath = (meta.path || meta.file || meta.filePath || "").toString();
-		const content = (params.content || params.text || "").toString();
+		const meta = (params.metadata || {}) as Record<string, unknown>;
+		const filePath = ((meta.path || meta.file || meta.filePath || "") as string).toString();
+		const content = ((params.content || params.text || "") as string).toString();
 		const qualifiedName = (
-			meta.qualified_name ||
-			meta.qualifiedName ||
-			meta.symbol ||
-			""
+			(meta.qualified_name || meta.qualifiedName || meta.symbol || "") as string
 		).toString();
 		const signature = (meta.signature || "").toString();
 		const startLine = meta.start_line || meta.startLine || null;
 		const endLine = meta.end_line || meta.endLine || null;
-		const tokenEstimate = meta.token_estimate || Math.max(1, Math.ceil(content.length / 4));
-		const chunkKind = (params.chunk_kind || meta.chunk_kind || "code").toString();
+		const tokenEstimate =
+			(meta.token_estimate as number | undefined) || Math.max(1, Math.ceil(content.length / 4));
+		const chunkKind = ((params.chunk_kind || meta.chunk_kind || "code") as string).toString();
 		const now = Date.now();
 
 		// Determina file_id como sha256(project|path) para compatibilidade com reindex
@@ -983,10 +998,10 @@ function handleUpsertChunk(params: any): string {
 
 		// Remove qualquer chunk FTS pré-existente com mesmo id
 		try {
-			db.run("DELETE FROM l2j_chunk_fts WHERE chunk_id = ?;", chunkId);
+			db.run("DELETE FROM l2j_chunk_fts WHERE chunk_id = ?;", [chunkId]);
 		} catch {}
 		try {
-			db.run("DELETE FROM l2j_chunks WHERE id = ?;", chunkId);
+			db.run("DELETE FROM l2j_chunks WHERE id = ?;", [chunkId]);
 		} catch {}
 
 		// Insere o chunk principal
@@ -1005,13 +1020,13 @@ function handleUpsertChunk(params: any): string {
 				signature || "",
 				content || "",
 				"",
-				startLine,
-				endLine,
+				(startLine as string | number | null) ?? null,
+				(endLine as string | number | null) ?? null,
 				tokenEstimate,
-				params.embedding_model || "jina-embeddings-v2-base-code",
+				(params.embedding_model as string | undefined) || "jina-embeddings-v2-base-code",
 				params.embedding && Array.isArray(params.embedding)
-					? params.embedding.length
-					: params.embedding_dim || 0,
+					? (params.embedding as unknown[]).length
+					: (params.embedding_dim as number | undefined) || 0,
 				now,
 			],
 		);
@@ -1042,7 +1057,7 @@ function handleUpsertChunk(params: any): string {
 					`INSERT OR REPLACE INTO l2j_embeddings_cache(cache_key, model, dim, vector_blob, created_at) VALUES (?, ?, ?, ?, ?);`,
 					[
 						chunkId,
-						params.embedding_model || "jina-embeddings-v2-base-code",
+						(params.embedding_model as string | undefined) || "jina-embeddings-v2-base-code",
 						f32.length,
 						blob,
 						now,
@@ -1056,8 +1071,8 @@ function handleUpsertChunk(params: any): string {
 
 		db.close();
 		return `ok: upserted ${chunkId}`;
-	} catch (err: any) {
-		return `error: ${err?.message || err}`;
+	} catch (err) {
+		return `error: ${err instanceof Error ? err.message : String(err)}`;
 	}
 }
 
@@ -1305,16 +1320,27 @@ function handleMessage(req: JsonRpcRequest) {
 
 		case "tools/call": {
 			const toolName = req.params?.name;
-			const args = req.params?.arguments || {};
+			const args = (req.params?.arguments || {}) as Record<string, unknown>;
 
 			// Fast-path: upsert_chunk is a write operation; handle it directly and return immediately
 			if (toolName === "upsert_chunk") {
 				try {
-					const res = handleUpsertChunk(args.arguments || args);
-					sendResponse(req.id, { content: [{ type: "text", text: res }], isError: false });
-				} catch (e: any) {
+					const res = handleUpsertChunk(
+						((args as { arguments?: unknown }).arguments as Record<string, unknown> | undefined) ||
+							args,
+					);
 					sendResponse(req.id, {
-						content: [{ type: "text", text: `Erro ao executar upsert_chunk: ${e?.message || e}` }],
+						content: [{ type: "text", text: res }],
+						isError: false,
+					});
+				} catch (e) {
+					sendResponse(req.id, {
+						content: [
+							{
+								type: "text",
+								text: `Erro ao executar upsert_chunk: ${e instanceof Error ? e.message : String(e)}`,
+							},
+						],
 						isError: true,
 					});
 				}
@@ -1322,34 +1348,40 @@ function handleMessage(req: JsonRpcRequest) {
 			}
 
 			(async () => {
+				const ta = args as {
+					project?: string;
+					cluster_id?: string;
+					query?: string;
+					limit?: number;
+					target_path?: string;
+					target?: string;
+					action?: string;
+					slug?: string;
+					min_stars?: number;
+					repo_url?: string;
+					skill_name?: string;
+					arguments?: unknown;
+				};
 				try {
 					let resultText = "";
 					if (toolName === "get_project_l0_index") {
-						resultText = handleGetProjectL0Index(args.project);
+						resultText = handleGetProjectL0Index(ta.project);
 					} else if (toolName === "expand_graph_node") {
-						resultText = handleExpandGraphNode(args.cluster_id || "", args.project);
+						resultText = handleExpandGraphNode(ta.cluster_id || "", ta.project);
 					} else if (toolName === "code_search") {
-						resultText = await handleCodeSearch(
-							args.query || "",
-							args.limit || 10,
-							args.cluster_id,
-						);
+						resultText = await handleCodeSearch(ta.query || "", ta.limit || 10, ta.cluster_id);
 					} else if (toolName === "ast_skeleton_tree") {
-						resultText = handleAstSkeletonTree(args.target_path || "", args.project);
+						resultText = handleAstSkeletonTree(ta.target_path || "", ta.project);
 					} else if (toolName === "ast_predict_context") {
-						resultText = handleAstPredictContext(args.target || "", args.project);
+						resultText = handleAstPredictContext(ta.target || "", ta.project);
 					} else if (toolName === "hermes_project_manager") {
-						resultText = handleProjectManager(args.action || "list", args.slug);
+						resultText = handleProjectManager(ta.action || "list", ta.slug);
 					} else if (toolName === "find_skills") {
-						resultText = await handleFindSkills(
-							args.query || "",
-							args.limit || 10,
-							args.min_stars ?? 50,
-						);
+						resultText = await handleFindSkills(ta.query || "", ta.limit || 10, ta.min_stars ?? 50);
 					} else if (toolName === "install_skill") {
-						resultText = handleInstallSkill(args.repo_url || "", args.skill_name);
+						resultText = handleInstallSkill(ta.repo_url || "", ta.skill_name);
 					} else if (toolName === "manage_skills") {
-						resultText = handleManageSkills(args.action || "list", args.skill_name);
+						resultText = handleManageSkills(ta.action || "list", ta.skill_name);
 					} else {
 						sendResponse(
 							req.id,
@@ -1366,10 +1398,13 @@ function handleMessage(req: JsonRpcRequest) {
 						content: [{ type: "text", text: resultText }],
 						isError: false,
 					});
-				} catch (callErr: any) {
+				} catch (callErr) {
 					sendResponse(req.id, {
 						content: [
-							{ type: "text", text: `Erro ao executar ferramenta: ${callErr?.message || callErr}` },
+							{
+								type: "text",
+								text: `Erro ao executar ferramenta: ${callErr instanceof Error ? callErr.message : String(callErr)}`,
+							},
 						],
 						isError: true,
 					});
