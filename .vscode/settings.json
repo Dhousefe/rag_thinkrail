@@ -1,0 +1,10 @@
+{
+  "acp.agents": {
+    "ThinkRail": {
+      "command": "npx",
+      "args": ["--yes", "tsx", "${workspaceFolder}/apps/cli/src/index.ts", "acp"],
+      "displayName": "ThinkRail (local)"
+    }
+  },
+  "acp.defaultWorkingDirectory": "${workspaceFolder}"
+}

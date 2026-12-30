@@ -15,7 +15,7 @@ export interface CliOptions {
 
 export type ParseEnv = Record<string, string | undefined>;
 
-const SUBCOMMANDS = ["update", "uninstall"] as const;
+const SUBCOMMANDS = ["update", "uninstall", "acp"] as const;
 
 export type Subcommand = (typeof SUBCOMMANDS)[number];
 
@@ -25,6 +25,7 @@ export function parseSubcommand(argv: readonly string[]): Subcommand | undefined
 
 export const USAGE = `Usage: thinkrail [options] [project-dir]
        thinkrail update [--channel stable|nightly] [--version X.Y.Z|X.Y.Z-nightly.N|latest]
+       thinkrail acp
        thinkrail uninstall [--remove-data|--keep-data] [-y]
 
 Boots the ThinkRail engine host in-process and opens the browser to the app.

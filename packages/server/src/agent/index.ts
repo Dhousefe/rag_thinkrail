@@ -1,4 +1,5 @@
 export * from "./agentSessionManager";
+export { runAcp, ACP_PROTOCOL_VERSION } from "../acp/server";
 export { disableAnthropicExtraUsageWarning, globalProviderWarnings } from "./anthropicExtraUsage";
 export {
 	AVELLO_BASE_URL,

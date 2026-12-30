@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import { type BuildKind, bootHost } from "@thinkrail/server";
+import { type BuildKind, bootHost, runAcp } from "@thinkrail/server";
 import { spawnDetached } from "@thinkrail/shared/spawn";
 import { printStartupMark } from "@thinkrail/shared/startupMark";
 import { channel, posthogProjectKey, version } from "@thinkrail/shared/version";
@@ -26,6 +26,10 @@ async function bootstrap(build: BuildKind): Promise<void> {
 	const argv = Bun.argv.slice(2);
 	const subcommand = parseSubcommand(argv);
 	if (subcommand) {
+		if (subcommand === "acp") {
+			await runAcp();
+			return;
+		}
 		const exitCode =
 			subcommand === "update"
 				? await runUpdate(argv.slice(1), process.env, build)
